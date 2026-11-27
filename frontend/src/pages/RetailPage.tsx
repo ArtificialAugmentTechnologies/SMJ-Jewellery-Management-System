@@ -119,8 +119,11 @@ function CustomerStep({ initial, onSelect }: { initial: CustomerDetail | null; o
             placeholder="9876543210"
             value={mobile}
             onChange={(e) => {
-              setMobile(digitsOnly(e.target.value));
+              const value = digitsOnly(e.target.value);
+              setMobile(value);
               setFound(null);
+              // Clear the "invalid number" message as soon as a valid 10-digit number is typed.
+              if (mobileError && MOBILE_RE.test(value)) setMobileError(null);
             }}
             error={mobileError}
             hint={t('retail.mobileHint')}
@@ -249,6 +252,8 @@ export function NewCustomerModal({
   const [email, setEmail] = useState('');
   const [mob, setMob] = useState(mobile);
   const [errors, setErrors] = useState<Record<string, string>>({});
+  // A field's error goes away as soon as it is edited; it is checked again on save.
+  const clearError = (field: string) => setErrors((e) => (e[field] ? { ...e, [field]: '' } : e));
   const [saving, setSaving] = useState(false);
   const [lastOpen, setLastOpen] = useState(false);
 
@@ -302,14 +307,17 @@ export function NewCustomerModal({
     >
       <form id="new-customer-form" onSubmit={submit} className="space-y-3">
         <p className="text-sm text-muted">{t('retail.newCustomerHint')}</p>
-        <Input label={t('common.name')} required value={name} onChange={(e) => setName(e.target.value)} error={errors.name} maxLength={120} autoFocus />
-        <Input label={t('common.email')} type="email" value={email} onChange={(e) => setEmail(e.target.value)} error={errors.email} maxLength={255} />
+        <Input label={t('common.name')} required value={name} onChange={(e) => { setName(e.target.value); clearError('name'); }} error={errors.name} maxLength={120} autoFocus />
+        <Input label={t('common.email')} type="email" value={email} onChange={(e) => { setEmail(e.target.value); clearError('email'); }} error={errors.email} maxLength={255} />
         <Input
           label={t('common.mobile')}
           required
           inputMode="numeric"
           value={mob}
-          onChange={(e) => setMob(digitsOnly(e.target.value))}
+          onChange={(e) => {
+            setMob(digitsOnly(e.target.value));
+            clearError('mobile');
+          }}
           error={errors.mobile}
           prefix="+91"
         />

@@ -45,6 +45,12 @@ export const formatMoney = (v: unknown) => inr.format(num(v));
 /** Money without the ₹ symbol (used in PDFs, whose built-in fonts lack the glyph). */
 export const formatAmount = (v: unknown) => inrPlain.format(num(v));
 export const formatWeight = (v: unknown) => `${num(v).toFixed(3)} g`;
+/** part as a percentage of whole, e.g. "5%" or "2.5%" (at most 2 decimals); '' when there is nothing to show. */
+export function formatPercent(part: unknown, whole: unknown) {
+  const p = num(part), w = num(whole);
+  if (p <= 0 || w <= 0) return '';
+  return `${Number(((p / w) * 100).toFixed(2))}%`;
+}
 export const formatInt = (v: unknown) => new Intl.NumberFormat('en-IN').format(num(v));
 
 /** yyyy-mm-dd in local time, for <input type="date">. */

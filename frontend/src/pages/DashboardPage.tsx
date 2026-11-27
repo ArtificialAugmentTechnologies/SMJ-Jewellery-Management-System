@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, Boxes, Clock, Coins, Gem, IndianRupee, PackagePlus, Receipt, ShoppingBag, Truck, Users, Wallet } from 'lucide-react';
+import { ArrowRight, BadgePercent, Boxes, Clock, Coins, Gem, IndianRupee, PackagePlus, Receipt, ShoppingBag, Truck, Users, Wallet } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { useAuth } from '../context/AppProviders';
+import { useAuth, useMode } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
-import { formatDateTime, formatInt, formatMoney, formatMonth, formatWeight, num } from '../lib/format';
+import { formatDateTime, formatInt, formatMoney, formatMonth, formatWeight, num, toDateInput } from '../lib/format';
 import type { GoldRate, InvoiceRow } from '../lib/types';
 import { Button, Card, CardHeader, DataTable, PageHeader, PageLoader, StatCard, cx } from '../components/ui';
-import { PaymentBadge, TypeBadge } from '../components/badges';
+import { PaymentBadge } from '../components/badges';
 
 interface Summary {
   total_customers: number;
@@ -24,6 +24,9 @@ interface Summary {
   monthlySales: { month: string; total: string; invoices: number | string }[];
   outstanding: string;
   active_parties: number;
+  gst_count: number | string;
+  gst_amount: string;
+  gst_sales: string;
   currentRate: GoldRate | null;
   recentTransactions: InvoiceRow[];
 }
@@ -31,8 +34,11 @@ interface Summary {
 export default function DashboardPage() {
   const { t, lang } = useI18n();
   const { isAdmin } = useAuth();
+  const { mode } = useMode();
+  const retail = mode === 'retail';
   const navigate = useNavigate();
-  const { data, loading } = useAsync(() => api.get<{ data: Summary }>('/dashboard').then((r) => r.data), []);
+  // Sales figures, the chart and recent bills follow the Retail / Wholesale switch.
+  const { data, loading } = useAsync(() => api.get<{ data: Summary }>('/dashboard', { type: mode }).then((r) => r.data), [mode]);
 
   if (loading && !data) return <PageLoader />;
   const d = data;
@@ -78,12 +84,15 @@ export default function DashboardPage() {
         <Card>
           <CardHeader title={t('dashboard.quickActions')} />
           <div className="grid gap-2">
-            <Button icon={ShoppingBag} onClick={() => navigate('/retail')} className="justify-start">
-              {t('dashboard.newRetailBill')}
-            </Button>
-            <Button variant="secondary" icon={Truck} onClick={() => navigate('/wholesale/new-bill')} className="justify-start">
-              {t('dashboard.newWholesaleBill')}
-            </Button>
+            {retail ? (
+              <Button icon={ShoppingBag} onClick={() => navigate('/retail')} className="justify-start">
+                {t('dashboard.newRetailBill')}
+              </Button>
+            ) : (
+              <Button icon={Truck} onClick={() => navigate('/wholesale/new-bill')} className="justify-start">
+                {t('dashboard.newWholesaleBill')}
+              </Button>
+            )}
             {isAdmin && (
               <Button variant="outline" icon={PackagePlus} onClick={() => navigate('/stock')} className="justify-start">
                 {t('dashboard.stockInward')}
@@ -95,28 +104,29 @@ export default function DashboardPage() {
 
       {d && (
         <section className="mb-6 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          <StatCard label={t('dashboard.totalCustomers')} value={formatInt(d.total_customers)} icon={Users} tone="blue" />
+          {retail ? (
+            <StatCard label={t('dashboard.totalCustomers')} value={formatInt(d.total_customers)} icon={Users} tone="blue" to="/customers" action={t('dashboard.viewAll')} />
+          ) : (
+            <StatCard label={t('dashboard.wholesaleAccounts')} value={formatInt(d.active_parties)} icon={Users} tone="blue" to="/wholesale" action={t('dashboard.viewAll')} />
+          )}
           <StatCard
-            label={t('dashboard.retailSales')}
-            value={formatMoney(d.retail_total)}
-            sub={t('dashboard.invoicesCount', { count: d.retail_count })}
-            icon={ShoppingBag}
-            tone="gold"
+            label={t(retail ? 'dashboard.retailSales' : 'dashboard.wholesaleSales')}
+            value={formatMoney(retail ? d.retail_total : d.wholesale_total)}
+            sub={t('dashboard.invoicesCount', { count: retail ? d.retail_count : d.wholesale_count })}
+            icon={retail ? ShoppingBag : Truck}
+            tone={retail ? 'gold' : 'green'}
+            to="/billing"
+            action={t('dashboard.viewAll')}
           />
-          <StatCard
-            label={t('dashboard.wholesaleSales')}
-            value={formatMoney(d.wholesale_total)}
-            sub={`${t('dashboard.invoicesCount', { count: d.wholesale_count })} · ${t('dashboard.activeParties', { count: d.active_parties })}`}
-            icon={Truck}
-            tone="green"
-          />
-          <StatCard label={t('dashboard.totalProducts')} value={formatInt(d.total_products)} icon={Gem} tone="slate" />
+          <StatCard label={t('dashboard.totalProducts')} value={formatInt(d.total_products)} icon={Gem} tone="slate" to="/products" action={t('dashboard.viewAll')} />
           <StatCard
             label={t('dashboard.availableStock')}
             value={`${formatInt(d.available_stock)} ${t('common.pieces')}`}
             sub={formatWeight(d.available_weight)}
             icon={Boxes}
             tone="blue"
+            to="/stock?tab=history"
+            action={t('dashboard.viewAll')}
           />
           <StatCard
             label={t('dashboard.todaySales')}
@@ -124,18 +134,33 @@ export default function DashboardPage() {
             sub={t('dashboard.invoicesCount', { count: num(d.today_count) })}
             icon={IndianRupee}
             tone="gold"
+            to={`/billing?from=${toDateInput()}`}
+            action={t('dashboard.viewAll')}
+          />
+          <StatCard
+            label={t('dashboard.gstBills')}
+            value={formatInt(num(d.gst_count))}
+            sub={`${t('dashboard.gstCollected', { amount: formatMoney(d.gst_amount) })} · ${formatMoney(d.gst_sales)}`}
+            icon={BadgePercent}
+            tone="green"
+            to="/billing?gst=yes"
+            action={t('dashboard.viewAll')}
           />
           <StatCard
             label={t('dashboard.outstanding')}
             value={formatMoney(d.outstanding)}
             icon={Wallet}
             tone={num(d.outstanding) > 0 ? 'rose' : 'green'}
+            to="/billing?status=outstanding"
+            action={t('dashboard.viewAll')}
           />
           <StatCard
             label={t('nav.billing')}
-            value={formatInt(num(d.retail_count) + num(d.wholesale_count))}
+            value={formatInt(retail ? d.retail_count : d.wholesale_count)}
             icon={Receipt}
             tone="slate"
+            to="/billing"
+            action={t('dashboard.viewAll')}
           />
         </section>
       )}
@@ -159,7 +184,6 @@ export default function DashboardPage() {
           columns={[
             { key: 'no', header: t('billing.invoiceNumber'), render: (r) => <span className="font-medium">{r.invoice_number}</span> },
             { key: 'name', header: t('common.name'), render: (r) => r.owner_name },
-            { key: 'type', header: t('common.type'), render: (r) => <TypeBadge type={r.invoice_type} />, hideSm: true },
             { key: 'date', header: t('common.date'), render: (r) => formatDateTime(r.invoice_date, lang), hideSm: true },
             { key: 'total', header: t('totals.grandTotal'), align: 'right', render: (r) => <span className="tabular font-medium">{formatMoney(r.grand_total)}</span> },
             { key: 'status', header: t('common.status'), render: (r) => <PaymentBadge status={r.payment_status} /> },

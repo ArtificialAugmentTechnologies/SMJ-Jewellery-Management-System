@@ -86,11 +86,21 @@ const movementsSchema = z.object({
   to: z.coerce.date().optional(),
   ...v.pagination,
   limit: z.coerce.number().int().min(1).max(1000).default(100),
+  scope: z.enum(['retail']).optional(),
 });
+
+/**
+ * Retail view of the stock ledger: stock inward plus movements from retail bills
+ * (a bill with no wholesale party). Wholesale distributions and party sales are left out.
+ */
+const RETAIL_MOVEMENTS = sql`(m.movement_type = 'inward'
+  OR (m.reference_type = 'invoice' AND m.to_party_id IS NULL AND m.from_party_id IS NULL))`;
+const summarySchema = z.object({ scope: z.enum(['retail']).optional() });
 
 export async function listMovements(req: Request, res: Response) {
   const q = parseQuery(movementsSchema, req);
   const filters = [sql`TRUE`];
+  if (q.scope === 'retail') filters.push(RETAIL_MOVEMENTS);
   if (q.type) filters.push(sql`m.movement_type = ${q.type}`);
   if (q.product_id) filters.push(sql`m.product_id = ${q.product_id}`);
   if (q.party_id) filters.push(sql`(m.to_party_id = ${q.party_id} OR m.from_party_id = ${q.party_id})`);
@@ -118,7 +128,8 @@ export async function listMovements(req: Request, res: Response) {
   res.json({ data: rows.rows, total: Number(total.rows[0].total) });
 }
 
-export async function stockSummary(_req: Request, res: Response) {
+export async function stockSummary(req: Request, res: Response) {
+  const { scope } = parseQuery(summarySchema, req);
   const db = getDb();
   const totals = await db.execute(sql`
     SELECT
@@ -133,7 +144,8 @@ export async function stockSummary(_req: Request, res: Response) {
         - COALESCE(sum(weight)   FILTER (WHERE (movement_type = 'returned' AND reference_type = 'invoice')), 0)                  AS sold_weight,
       COALESCE(sum(quantity) FILTER (WHERE movement_type = 'returned' AND reference_type IS DISTINCT FROM 'invoice'), 0) AS returned,
       COALESCE(sum(weight)   FILTER (WHERE movement_type = 'returned' AND reference_type IS DISTINCT FROM 'invoice'), 0) AS returned_weight
-    FROM stock_movements
+    FROM stock_movements m
+    WHERE ${scope === 'retail' ? RETAIL_MOVEMENTS : sql`TRUE`}
   `);
   const available = await db.execute(sql`
     SELECT COALESCE(sum(quantity), 0) AS available, COALESCE(sum(quantity * weight), 0) AS available_weight

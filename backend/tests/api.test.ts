@@ -605,6 +605,64 @@ describe('Dashboard and reports', () => {
     assert.equal(d.monthlySales.slice(1).reduce((a: number, m: Json) => a + Number(m.invoices), 0), 0);
   });
 
+  it('dashboard can be limited to retail or wholesale, with GST bill figures', async () => {
+    for (const type of ['retail', 'wholesale'] as const) {
+      const r = await api('GET', `/dashboard?type=${type}`, undefined, staffToken);
+      assert.equal(r.status, 200);
+      const d = r.body.data;
+      assert.ok(d.recentTransactions.every((t: Json) => t.invoice_type === type));
+      assert.equal(Number(d.monthlySales[0].invoices), type === 'retail' ? 4 : 1);
+      // The GST box matches the bill list filtered to bills that charged GST.
+      const list = await api('GET', `/invoices?type=${type}&gst=yes`, undefined, staffToken);
+      assert.equal(list.status, 200);
+      assert.equal(Number(d.gst_count), list.body.total);
+      assert.equal(Number(d.gst_amount).toFixed(2), Number(list.body.sum_gst).toFixed(2));
+      assert.ok(list.body.data.every((i: Json) => Number(i.gst_amount) > 0));
+    }
+    const retail = (await api('GET', '/dashboard?type=retail', undefined, staffToken)).body.data;
+    assert.ok(Number(retail.gst_count) >= 1, 'the GST test bill is counted');
+    const bad = await api('GET', '/dashboard?type=other', undefined, staffToken);
+    assert.equal(bad.status, 400);
+  });
+
+  it("customer list counts each customer's own bills, with sort and filters", async () => {
+    const r = await api('GET', '/customers?sort=bills', undefined, staffToken);
+    assert.equal(r.status, 200);
+    for (const c of r.body.data) {
+      const bills = await api('GET', `/invoices?customer_id=${c.id}&limit=500`, undefined, staffToken);
+      assert.equal(c.invoiceCount, bills.body.total, `bill count for ${c.name}`);
+      assert.equal(Number(c.totalPurchases).toFixed(2), Number(bills.body.sum_grand_total).toFixed(2));
+    }
+    const counts = r.body.data.map((c: Json) => c.invoiceCount);
+    assert.deepEqual(counts, [...counts].sort((a: number, b: number) => b - a), 'sorted by most bills');
+    assert.ok(counts[0] > 1, 'a customer with several bills shows them all');
+    const none = await api('GET', '/customers?has_bills=without', undefined, staffToken);
+    assert.ok(none.body.data.every((c: Json) => c.invoiceCount === 0));
+    const future = await api('GET', '/customers?from=2100-01-01', undefined, staffToken);
+    assert.equal(future.body.total, 0);
+  });
+
+  it('retail stock view leaves out wholesale movements', async () => {
+    const r = await api('GET', '/stock/summary?scope=retail', undefined, staffToken);
+    assert.equal(r.status, 200);
+    assert.equal(Number(r.body.data.total_out), 0);
+    assert.equal(Number(r.body.data.returned), 0);
+    const m = await api('GET', '/stock/movements?scope=retail&limit=1000', undefined, staffToken);
+    assert.ok(m.body.data.length > 0);
+    assert.ok(m.body.data.every((x: Json) => x.reference_type !== 'distribution' && !x.to_party_name && !x.from_party_name));
+  });
+
+  it('bill list filters: outstanding (partial or unpaid) and without GST', async () => {
+    const out = await api('GET', '/invoices?payment_status=outstanding', undefined, staffToken);
+    assert.equal(out.status, 200);
+    assert.ok(out.body.data.every((i: Json) => i.payment_status === 'partial' || i.payment_status === 'unpaid'));
+    const dash = (await api('GET', '/dashboard', undefined, staffToken)).body.data;
+    const due = out.body.data.reduce((a: number, i: Json) => a + Number(i.grand_total) - Number(i.amount_paid), 0);
+    assert.equal(due.toFixed(2), Number(dash.outstanding).toFixed(2));
+    const noGst = await api('GET', '/invoices?gst=no', undefined, staffToken);
+    assert.ok(noGst.body.data.every((i: Json) => Number(i.gst_amount) === 0));
+  });
+
   for (const report of [
     'daily-sales', 'monthly-sales', 'retail-sales', 'wholesale-sales', 'customer-history',
     'product-sales', 'stock-inward', 'stock-outward', 'returned-items', 'outstanding-payments',

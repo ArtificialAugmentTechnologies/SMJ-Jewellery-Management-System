@@ -1,5 +1,6 @@
 import { useI18n } from '../../i18n';
-import { formatDateTime, formatMoney, formatWeight, num } from '../../lib/format';
+import { SIGNATURE_BOX, SIGNATURE_STROKES, strokePath } from '../../lib/signature';
+import { formatDateTime, formatMoney, formatPercent, formatWeight, num } from '../../lib/format';
 import { STORE } from '../../lib/store';
 import type { Invoice } from '../../lib/types';
 import { PaymentBadge } from '../badges';
@@ -8,9 +9,9 @@ import { cx } from '../ui';
 
 /** Printable invoice. Rendered on screen and printed via window.print(). */
 export default function InvoiceView({ invoice, draft = false }: { invoice: Invoice; draft?: boolean }) {
+  const balance = num(invoice.grandTotal) - num(invoice.amountPaid);
   const { t, lang } = useI18n();
   const owner = invoice.customer ?? invoice.party;
-  const balance = num(invoice.grandTotal) - num(invoice.amountPaid);
 
   return (
     <article className={cx('print-area relative overflow-hidden rounded-2xl border border-line bg-surface p-5 sm:p-8', draft && 'border-dashed')}>
@@ -91,7 +92,16 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
                 <td className="px-2 py-2 text-right">{formatMoney(it.goldRate)}</td>
                 <td className="px-2 py-2 text-right">{formatMoney(it.goldAmount)}</td>
                 <td className="px-2 py-2 text-right">{formatMoney(it.makingCharges)}</td>
-                <td className="px-2 py-2 text-right">{num(it.discount) ? `− ${formatMoney(it.discount)}` : '—'}</td>
+                <td className="px-2 py-2 text-right">
+                  {num(it.discount) ? (
+                    <>
+                      <span className="whitespace-nowrap">− {formatMoney(it.discount)}</span>
+                      <span className="block text-xs text-muted">({formatPercent(it.discount, num(it.goldAmount) + num(it.makingCharges))})</span>
+                    </>
+                  ) : (
+                    '—'
+                  )}
+                </td>
                 <td className="px-2 py-2 text-right font-semibold text-ink">{formatMoney(it.totalAmount)}</td>
               </tr>
             ))}
@@ -117,8 +127,16 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
           <Row label={t('totals.goldAmount')} value={formatMoney(invoice.goldAmount)} />
           <Row label={t('totals.makingCharges')} value={formatMoney(invoice.makingCharges)} />
           <Row label={t('totals.subtotal')} value={formatMoney(invoice.subtotal)} />
-          <Row label={t('totals.itemDiscount')} value={`− ${formatMoney(invoice.itemDiscount)}`} />
-          <Row label={t('totals.overallDiscountShort')} value={`− ${formatMoney(invoice.overallDiscount)}`} />
+          <Row label={withPercent(t('totals.itemDiscount'), invoice.itemDiscount, invoice.subtotal)} value={`− ${formatMoney(invoice.itemDiscount)}`} />
+          {num(invoice.overallDiscount) > 0 && (
+            <Row
+              label={withPercent(t('totals.overallDiscountShort'), invoice.overallDiscount, num(invoice.subtotal) - num(invoice.itemDiscount))}
+              value={`− ${formatMoney(invoice.overallDiscount)}`}
+            />
+          )}
+          {num(invoice.itemDiscount) > 0 && num(invoice.overallDiscount) > 0 && (
+            <Row label={withPercent(t('totals.totalDiscount'), invoice.discount, invoice.subtotal)} value={`− ${formatMoney(invoice.discount)}`} />
+          )}
           {num(invoice.gstAmount) > 0 && (
             <>
               <Row label={t('totals.taxable')} value={formatMoney(num(invoice.subtotal) - num(invoice.discount))} />
@@ -131,17 +149,38 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
             <dd>{formatMoney(invoice.grandTotal)}</dd>
           </div>
           <Row label={t('payment.paid')} value={formatMoney(invoice.amountPaid)} />
-          <Row label={t('payment.balance')} value={formatMoney(balance)} strong={balance > 0} />
+          {/* Balance due is shown on wholesale bills only. */}
+          {invoice.invoiceType === 'wholesale' && (
+            <Row label={t('payment.balance')} value={formatMoney(balance)} strong={balance > 0} />
+          )}
         </dl>
       </section>
 
       <footer className="mt-12 grid grid-cols-2 gap-8 text-xs text-muted">
         <div className="border-t border-line pt-2">{t('invoice.customerSignature')}</div>
-        <div className="border-t border-line pt-2 text-right">{t('invoice.signature')}</div>
+        <div className="relative border-t border-line pt-2 text-right">
+          {/* Sample signature (placeholder) sitting on the signatory line. */}
+          <svg
+            viewBox={`0 0 ${SIGNATURE_BOX.width} ${SIGNATURE_BOX.height}`}
+            className="absolute bottom-full right-0 mb-0.5 h-12 w-40 text-gold-900 dark:text-gold-200"
+            aria-hidden
+          >
+            {SIGNATURE_STROKES.map((s, i) => (
+              <path key={i} d={strokePath(s)} fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            ))}
+          </svg>
+          {t('invoice.signature')}
+        </div>
         <p className="col-span-2 text-center font-medium text-gold-700 dark:text-gold-300">{t('invoice.thankYou')}</p>
       </footer>
     </article>
   );
+}
+
+/** "Item Discounts (5%)": the discount as a share of the amount it was taken from. */
+function withPercent(label: string, part: unknown, whole: unknown) {
+  const pct = formatPercent(part, whole);
+  return pct ? `${label} (${pct})` : label;
 }
 
 /** CGST gets the larger half when the paise split is odd (matches the billing screen). */

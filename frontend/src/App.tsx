@@ -1,7 +1,7 @@
 import { lazy, Suspense, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { I18nProvider } from './i18n';
-import { AuthProvider, RateProvider, ThemeProvider, ToastProvider, useAuth } from './context/AppProviders';
+import { AuthProvider, ModeProvider, RateProvider, ThemeProvider, ToastProvider, useAuth } from './context/AppProviders';
 import AppLayout from './components/layout/AppLayout';
 import { PageLoader } from './components/ui';
 import LoginPage from './pages/LoginPage';
@@ -39,6 +39,7 @@ export default function App() {
         <ToastProvider>
           <AuthProvider>
             <RateProvider>
+              <ModeProvider>
               <BrowserRouter>
                 <Suspense fallback={<PageLoader />}>
                   <Routes>
@@ -71,6 +72,7 @@ export default function App() {
                   </Routes>
                 </Suspense>
               </BrowserRouter>
+              </ModeProvider>
             </RateProvider>
           </AuthProvider>
         </ToastProvider>

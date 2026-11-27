@@ -152,6 +152,7 @@ export interface InvoiceRow {
   grand_total: string;
   amount_paid: string;
   payment_status: PaymentStatus;
+  gst_amount?: string;
   owner_name: string;
   owner_mobile: string;
 }

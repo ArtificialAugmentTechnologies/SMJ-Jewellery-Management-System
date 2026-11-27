@@ -5,9 +5,9 @@ import { useI18n } from '../i18n';
 import { useToast } from '../context/AppProviders';
 import { api, ApiError } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
-import { digitsOnly, formatDate, formatMoney, num } from '../lib/format';
+import { dateInputToIso, digitsOnly, formatDate, formatMoney, num } from '../lib/format';
 import type { Customer, CustomerDetail } from '../lib/types';
-import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader, PageLoader, StatCard } from '../components/ui';
+import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader, PageLoader, Select, StatCard } from '../components/ui';
 import { PaymentBadge } from '../components/badges';
 import { NewCustomerModal } from './RetailPage';
 
@@ -17,17 +17,37 @@ export default function CustomersPage() {
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(50);
   const [adding, setAdding] = useState(false);
+  const [sort, setSort] = useState('recent');
+  const [hasBills, setHasBills] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const filtered = !!(hasBills || from || to);
   const debounced = useDebounced(search);
   const { data, loading, reload } = useAsync(
-    () => api.get<{ data: Customer[]; total: number }>('/customers', { search: debounced, limit }),
-    [debounced, limit],
+    () =>
+      api.get<{ data: Customer[]; total: number }>('/customers', {
+        search: debounced,
+        sort,
+        has_bills: hasBills,
+        from: dateInputToIso(from),
+        to: dateInputToIso(to, 1),
+        limit,
+      }),
+    [debounced, sort, hasBills, from, to, limit],
   );
+  const clearFilters = () => {
+    setSort('recent');
+    setHasBills('');
+    setFrom('');
+    setTo('');
+  };
 
   // "Add Customer" is offered only after a real search (3+ characters) has finished with no match,
   // so staff always check for an existing record before creating a new one.
   const query = search.trim();
   const searched = query.length >= 3 && debounced.trim() === query && !loading && !!data;
-  const noMatch = searched && data.total === 0;
+  // With a filter on, an empty list means "nobody matches the filter", not "this is a new customer".
+  const noMatch = searched && !filtered && data.total === 0;
   // Carry what was typed into the new-customer form.
   const prefill = /^[0-9+s-]+$/.test(query)
     ? { mobile: digitsOnly(query).slice(-10), name: '', email: '' }
@@ -47,6 +67,37 @@ export default function CustomersPage() {
           aria-label={t('common.search')}
           autoFocus
         />
+        <div className="mb-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <Select
+            label={t('customers.sortBy')}
+            value={sort}
+            onChange={(e) => setSort(e.target.value)}
+            options={[
+              { value: 'recent', label: t('customers.sortRecent') },
+              { value: 'name', label: t('customers.sortName') },
+              { value: 'bills', label: t('customers.sortBills') },
+              { value: 'purchases', label: t('customers.sortPurchases') },
+              { value: 'last_purchase', label: t('customers.sortLastPurchase') },
+            ]}
+          />
+          <Select
+            label={t('customers.billsFilter')}
+            value={hasBills}
+            onChange={(e) => setHasBills(e.target.value)}
+            placeholder={t('common.all')}
+            options={[
+              { value: 'with', label: t('customers.withBills') },
+              { value: 'without', label: t('customers.withoutBills') },
+            ]}
+          />
+          <Input label={t('customers.purchasedFrom')} type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          <Input label={t('customers.purchasedTo')} type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+          <div className="flex items-end">
+            <Button variant="ghost" size="sm" onClick={clearFilters} disabled={sort === 'recent' && !filtered}>
+              {t('common.clear')}
+            </Button>
+          </div>
+        </div>
         {!noMatch && (
           <p className="mb-4 flex items-start gap-2 text-xs text-muted">
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />

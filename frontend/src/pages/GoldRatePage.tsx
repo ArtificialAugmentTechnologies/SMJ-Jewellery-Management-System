@@ -21,6 +21,10 @@ export default function GoldRatePage() {
 
   async function submit(e: FormEvent) {
     e.preventDefault();
+    if (new Date(effective).getTime() > Date.now()) {
+      notify(t('errors.future_effective_date'), 'error');
+      return;
+    }
     setSaving(true);
     try {
       await api.post('/gold-rates', {
@@ -94,6 +98,8 @@ export default function GoldRatePage() {
                 type="datetime-local"
                 required
                 value={effective}
+                max={toDateTimeInput()}
+                onFocus={(e) => (e.currentTarget.max = toDateTimeInput())}
                 onChange={(e) => setEffective(e.target.value)}
                 hint={t('rate.effectiveHint')}
                 wrapClassName="sm:col-span-2"

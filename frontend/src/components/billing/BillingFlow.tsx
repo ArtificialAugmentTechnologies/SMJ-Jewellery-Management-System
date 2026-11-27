@@ -18,7 +18,7 @@ import { useI18n } from '../../i18n';
 import { useAuth, useRate, useToast } from '../../context/AppProviders';
 import { api, ApiError } from '../../lib/api';
 import { calcLine, discountPaise, mgToNumber, paiseToNumber, paiseToString, toPaise, type DiscountMode } from '../../lib/money';
-import { formatMoney, formatWeight } from '../../lib/format';
+import { formatMoney, formatPercent, formatWeight } from '../../lib/format';
 import { downloadInvoicePdf } from '../../lib/exporters';
 import {
   CATEGORIES,
@@ -244,10 +244,11 @@ export default function BillingFlow({
   const [editingKey, setEditingKey] = useState<number | null>(null);
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [stock, setStock] = useState<Product[]>([]);
-  const [overallDiscount, setOverallDiscount] = useState(() =>
+  // The overall invoice discount is no longer entered on new bills; an older bill being edited keeps its own.
+  const [overallDiscount] = useState(() =>
     editInvoice && Number(editInvoice.overallDiscount) ? String(Number(editInvoice.overallDiscount)) : '',
   );
-  const [overallMode, setOverallMode] = useState<DiscountMode>('amount');
+  const overallMode: DiscountMode = 'amount';
   const [gstOn, setGstOn] = useState(() => !!editInvoice && Number(editInvoice.gstRate) > 0);
   const [gstRate, setGstRate] = useState(() => (editInvoice && Number(editInvoice.gstRate) > 0 ? String(Number(editInvoice.gstRate)) : '18'));
   const [payMode, setPayMode] = useState<PayMode>(() => (editInvoice ? payModeOf(editInvoice) : 'full'));
@@ -735,20 +736,7 @@ export default function BillingFlow({
             <CardHeader title={t('totals.summary')} />
             <TotalsSummary totals={totals} />
             <div className="mt-4 grid gap-4">
-              <Input
-                label={t('totals.overallDiscount')}
-                type="number"
-                inputMode="decimal"
-                min="0"
-                max={overallMode === 'percent' ? 100 : undefined}
-                step="0.01"
-                placeholder="0"
-                value={overallDiscount}
-                onChange={(e) => setOverallDiscount(e.target.value)}
-                error={overallError}
-                hint={overallMode === 'percent' && totals.overall > 0n ? `= ${formatMoney(paiseToNumber(totals.overall))}` : undefined}
-                suffix={<DiscountToggle value={overallMode} onChange={setOverallMode} />}
-              />
+              {overallError && <p className="text-sm text-red-600 dark:text-red-400">{overallError}</p>}
               <div className="rounded-xl border border-line p-3">
                 <label className="flex cursor-pointer items-center gap-3 text-sm font-medium text-ink">
                   <input
@@ -829,10 +817,13 @@ export default function BillingFlow({
                   <Input label={t('payment.reference')} value={payRef} onChange={(e) => setPayRef(e.target.value)} maxLength={120} />
                 </div>
               )}
-              <div className="tabular flex justify-between rounded-lg bg-surface-2/70 px-3 py-2 text-sm">
-                <span className="text-muted">{t('payment.balance')}</span>
-                <span className="font-semibold text-ink">{formatMoney(paiseToNumber(totals.grandTotal - (paidPaise > totals.grandTotal ? totals.grandTotal : paidPaise)))}</span>
-              </div>
+              {/* Balance due is shown on wholesale bills only. */}
+              {type === 'wholesale' && (
+                <div className="tabular flex justify-between rounded-lg bg-surface-2/70 px-3 py-2 text-sm">
+                  <span className="text-muted">{t('payment.balance')}</span>
+                  <span className="font-semibold text-ink">{formatMoney(paiseToNumber(totals.grandTotal - (paidPaise > totals.grandTotal ? totals.grandTotal : paidPaise)))}</span>
+                </div>
+              )}
               <Textarea label={t('common.notes')} value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={1000} />
             </div>
             <div className="mt-4 flex justify-end gap-2">
@@ -877,6 +868,12 @@ export default function BillingFlow({
   );
 }
 
+/** "Total Discount (5%)" from exact paise amounts. */
+function pctLabel(label: string, part: bigint, whole: bigint) {
+  const pct = formatPercent(paiseToNumber(part), paiseToNumber(whole));
+  return pct ? `${label} (${pct})` : label;
+}
+
 export function TotalsSummary({ totals }: { totals: BillTotals }) {
   const { t } = useI18n();
   const row = (label: string, value: string, cls = '') => (
@@ -890,9 +887,13 @@ export function TotalsSummary({ totals }: { totals: BillTotals }) {
       {row(t('totals.totalWeight'), formatWeight(mgToNumber(totals.totalWeightMg)))}
       {row(t('totals.goldAmount'), formatMoney(paiseToNumber(totals.goldAmount)))}
       {row(t('totals.makingCharges'), formatMoney(paiseToNumber(totals.making)))}
-      {row(t('totals.itemDiscount'), `− ${formatMoney(paiseToNumber(totals.itemDiscount))}`)}
-      {row(t('totals.overallDiscountShort'), `− ${formatMoney(paiseToNumber(totals.overall))}`)}
-      {row(t('totals.totalDiscount'), `− ${formatMoney(paiseToNumber(totals.discount))}`)}
+      {row(pctLabel(t('totals.itemDiscount'), totals.itemDiscount, totals.subtotal), `− ${formatMoney(paiseToNumber(totals.itemDiscount))}`)}
+      {totals.overall > 0n && (
+        <>
+          {row(pctLabel(t('totals.overallDiscountShort'), totals.overall, totals.subtotal - totals.itemDiscount), `− ${formatMoney(paiseToNumber(totals.overall))}`)}
+          {row(pctLabel(t('totals.totalDiscount'), totals.discount, totals.subtotal), `− ${formatMoney(paiseToNumber(totals.discount))}`)}
+        </>
+      )}
       {totals.gst > 0n && (
         <>
           {row(t('totals.taxable'), formatMoney(paiseToNumber(totals.taxable)))}

@@ -106,7 +106,10 @@ const listSchema = z.object({
   invoice_number: z.string().trim().max(30).optional(),
   customer_id: z.coerce.number().int().positive().optional(),
   party_id: z.coerce.number().int().positive().optional(),
-  payment_status: z.enum(['paid', 'partial', 'unpaid']).optional(),
+  // 'outstanding' = partly paid or unpaid (anything with a balance due).
+  payment_status: z.enum(['paid', 'partial', 'unpaid', 'outstanding']).optional(),
+  /** 'yes' = bills that charged GST, 'no' = bills without GST. */
+  gst: z.enum(['yes', 'no']).optional(),
   from: z.coerce.date().optional(),
   to: z.coerce.date().optional(),
   ...v.pagination,
@@ -119,7 +122,10 @@ export async function listInvoices(req: Request, res: Response) {
   if (q.invoice_number) f.push(sql`i.invoice_number ILIKE ${'%' + q.invoice_number + '%'}`);
   if (q.customer_id) f.push(sql`i.customer_id = ${q.customer_id}`);
   if (q.party_id) f.push(sql`i.party_id = ${q.party_id}`);
-  if (q.payment_status) f.push(sql`i.payment_status = ${q.payment_status}`);
+  if (q.payment_status === 'outstanding') f.push(sql`i.payment_status IN ('partial', 'unpaid')`);
+  else if (q.payment_status) f.push(sql`i.payment_status = ${q.payment_status}`);
+  if (q.gst === 'yes') f.push(sql`i.gst_amount > 0`);
+  if (q.gst === 'no') f.push(sql`i.gst_amount = 0`);
   if (q.from) f.push(sql`i.invoice_date >= ${q.from.toISOString()}`);
   if (q.to) f.push(sql`i.invoice_date < ${q.to.toISOString()}`);
   if (q.search) {
@@ -131,7 +137,7 @@ export async function listInvoices(req: Request, res: Response) {
   const db = getDb();
   const rows = await db.execute(sql`
     SELECT i.id, i.invoice_number, i.invoice_type, i.invoice_date, i.total_weight, i.grand_total,
-           i.amount_paid, i.payment_status,
+           i.amount_paid, i.payment_status, i.gst_amount,
            COALESCE(c.name, p.name) AS owner_name,
            COALESCE(c.mobile_number, p.mobile_number) AS owner_mobile
     FROM invoices i
@@ -143,7 +149,7 @@ export async function listInvoices(req: Request, res: Response) {
   `);
   const totals = await db.execute(sql`
     SELECT count(*) AS total, COALESCE(sum(i.grand_total), 0) AS sum_grand_total,
-           COALESCE(sum(i.total_weight), 0) AS sum_weight
+           COALESCE(sum(i.total_weight), 0) AS sum_weight, COALESCE(sum(i.gst_amount), 0) AS sum_gst
     FROM invoices i
     LEFT JOIN customers c ON c.id = i.customer_id
     LEFT JOIN wholesale_parties p ON p.id = i.party_id

@@ -1,15 +1,15 @@
 import { useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Download, FileDown, Lock, Pencil, Printer, Wallet } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { useAuth, useToast } from '../context/AppProviders';
+import { useAuth, useMode, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
 import { dateInputToIso, formatDateTime, formatMoney, formatWeight, num } from '../lib/format';
 import { downloadCsv, downloadInvoicePdf } from '../lib/exporters';
 import { PAYMENT_METHODS, type Invoice, type InvoiceRow, type PaymentMethod } from '../lib/types';
 import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader, PageLoader, Select } from '../components/ui';
-import { PaymentBadge, TypeBadge } from '../components/badges';
+import { PaymentBadge } from '../components/badges';
 import InvoiceView from '../components/billing/InvoiceView';
 import BillingFlow from '../components/billing/BillingFlow';
 
@@ -18,17 +18,22 @@ interface ListResponse {
   total: number;
   sum_grand_total: string;
   sum_weight: string;
+  sum_gst: string;
 }
 
 export default function BillingPage() {
   const { t, lang } = useI18n();
   const navigate = useNavigate();
+  // Filters can be preset from the URL, e.g. a dashboard card links to /billing?type=retail.
+  const [params] = useSearchParams();
   const [search, setSearch] = useState('');
   const [invoiceNo, setInvoiceNo] = useState('');
-  const [type, setType] = useState('');
-  const [status, setStatus] = useState('');
-  const [from, setFrom] = useState('');
-  const [to, setTo] = useState('');
+  // The Retail / Wholesale switch decides which bills are listed.
+  const { mode: type } = useMode();
+  const [gst, setGst] = useState(params.get('gst') ?? '');
+  const [status, setStatus] = useState(params.get('status') ?? '');
+  const [from, setFrom] = useState(params.get('from') ?? '');
+  const [to, setTo] = useState(params.get('to') ?? '');
   const [limit, setLimit] = useState(50);
   const dSearch = useDebounced(search);
   const dNo = useDebounced(invoiceNo);
@@ -38,19 +43,20 @@ export default function BillingPage() {
         search: dSearch,
         invoice_number: dNo,
         type,
+        gst,
         payment_status: status,
         from: dateInputToIso(from),
         to: dateInputToIso(to, 1),
         limit,
       }),
-    [dSearch, dNo, type, status, from, to, limit],
+    [dSearch, dNo, type, gst, status, from, to, limit],
   );
   const rows = data?.data ?? [];
 
   const clear = () => {
     setSearch('');
     setInvoiceNo('');
-    setType('');
+    setGst('');
     setStatus('');
     setFrom('');
     setTo('');
@@ -58,9 +64,9 @@ export default function BillingPage() {
 
   function exportCsv() {
     downloadCsv(
-      `billing-history-${new Date().toISOString().slice(0, 10)}`,
-      ['Invoice Number', 'Type', 'Customer / Party', 'Mobile', 'Invoice Date', 'Total Weight (g)', 'Grand Total', 'Paid', 'Payment Status'],
-      rows.map((r) => [r.invoice_number, r.invoice_type, r.owner_name, r.owner_mobile, formatDateTime(r.invoice_date), num(r.total_weight).toFixed(3), num(r.grand_total).toFixed(2), num(r.amount_paid).toFixed(2), r.payment_status]),
+      `billing-history-${type}-${new Date().toISOString().slice(0, 10)}`,
+      ['Invoice Number', 'Type', 'Customer / Party', 'Mobile', 'Invoice Date', 'Total Weight (g)', 'GST', 'Grand Total', 'Paid', 'Payment Status'],
+      rows.map((r) => [r.invoice_number, r.invoice_type, r.owner_name, r.owner_mobile, formatDateTime(r.invoice_date), num(r.total_weight).toFixed(3), num(r.gst_amount).toFixed(2), num(r.grand_total).toFixed(2), num(r.amount_paid).toFixed(2), r.payment_status]),
     );
   }
 
@@ -68,7 +74,7 @@ export default function BillingPage() {
     <div>
       <PageHeader
         title={t('billing.title')}
-        subtitle={t('billing.subtitle')}
+        subtitle={t(`invoiceTypes.${type}`)}
         actions={
           <Button variant="outline" icon={FileDown} onClick={exportCsv} disabled={!rows.length}>
             {t('common.exportCsv')}
@@ -80,13 +86,13 @@ export default function BillingPage() {
           <Input label={t('billing.customerName')} placeholder={t('billing.searchPlaceholder')} value={search} onChange={(e) => setSearch(e.target.value)} wrapClassName="lg:col-span-2" />
           <Input label={t('billing.invoiceNumber')} placeholder="SMJ-R-…" value={invoiceNo} onChange={(e) => setInvoiceNo(e.target.value)} />
           <Select
-            label={t('billing.invoiceType')}
-            value={type}
-            onChange={(e) => setType(e.target.value)}
+            label={t('billing.gst')}
+            value={gst}
+            onChange={(e) => setGst(e.target.value)}
             placeholder={t('common.all')}
             options={[
-              { value: 'retail', label: t('invoiceTypes.retail') },
-              { value: 'wholesale', label: t('invoiceTypes.wholesale') },
+              { value: 'yes', label: t('billing.withGst') },
+              { value: 'no', label: t('billing.withoutGst') },
             ]}
           />
           <Input label={t('common.from')} type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
@@ -96,7 +102,10 @@ export default function BillingPage() {
             value={status}
             onChange={(e) => setStatus(e.target.value)}
             placeholder={t('common.all')}
-            options={(['paid', 'partial', 'unpaid'] as const).map((s) => ({ value: s, label: t(`paymentStatus.${s}`) }))}
+            options={[
+              ...(['paid', 'partial', 'unpaid'] as const).map((s) => ({ value: s, label: t(`paymentStatus.${s}`) })),
+              { value: 'outstanding', label: t('dashboard.outstanding') },
+            ]}
           />
           <div className="flex items-end lg:col-span-5">
             <Button variant="ghost" size="sm" onClick={clear}>
@@ -105,6 +114,7 @@ export default function BillingPage() {
             {data && (
               <p className="tabular ml-auto text-sm text-muted">
                 {t('billing.totals', { count: data.total, weight: formatWeight(data.sum_weight), amount: formatMoney(data.sum_grand_total) })}
+                {num(data.sum_gst) > 0 && ` · ${t('billing.gstTotal', { amount: formatMoney(data.sum_gst) })}`}
               </p>
             )}
           </div>
@@ -129,8 +139,8 @@ export default function BillingPage() {
             },
             { key: 'm', header: t('common.mobile'), render: (r) => r.owner_mobile, hideSm: true },
             { key: 'd', header: t('invoice.date'), render: (r) => <span className="whitespace-nowrap">{formatDateTime(r.invoice_date, lang)}</span>, hideSm: true },
-            { key: 'ty', header: t('common.type'), render: (r) => <TypeBadge type={r.invoice_type} />, hideSm: true },
             { key: 'w', header: t('totals.totalWeight'), align: 'right', render: (r) => num(r.total_weight).toFixed(3), hideSm: true },
+            { key: 'gst', header: t('billing.gst'), align: 'right', render: (r) => (num(r.gst_amount) > 0 ? <span className="tabular">{formatMoney(r.gst_amount)}</span> : <span className="text-muted">—</span>), hideSm: true },
             { key: 'g', header: t('totals.grandTotal'), align: 'right', render: (r) => <span className="tabular font-medium">{formatMoney(r.grand_total)}</span> },
             { key: 's', header: t('payment.status'), render: (r) => <PaymentBadge status={r.payment_status} /> },
           ]}

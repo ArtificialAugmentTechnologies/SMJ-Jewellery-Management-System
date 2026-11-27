@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { ArrowDownToLine, ArrowUpFromLine, Boxes, CheckCircle2, FileDown, History, Plus, RotateCcw, ShoppingCart, Trash2, Users } from 'lucide-react';
+import { Boxes, PackageMinus, PackagePlus, CheckCircle2, FileDown, History, Plus, RotateCcw, ShoppingCart, Trash2, Users } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { useAuth, useToast } from '../context/AppProviders';
+import { useAuth, useMode, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { dateInputToIso, formatDateTime, formatInt, formatWeight, num, toDateTimeInput } from '../lib/format';
@@ -32,22 +32,36 @@ export default function StockPage() {
   const { t } = useI18n();
   const { isAdmin } = useAuth();
   const [params, setParams] = useSearchParams();
-  const tab = (params.get('tab') as Tab) || (isAdmin ? 'inward' : 'history');
+  // Retail mode shows only retail stock: no stock outward, party returns or stock with parties.
+  const { mode } = useMode();
+  const retail = mode === 'retail';
+  const requested = (params.get('tab') as Tab) || (isAdmin ? 'inward' : 'history');
+  const tab: Tab = retail && requested === 'outward' ? 'inward' : requested;
+  const historyType = params.get('type') ?? '';
   const [version, setVersion] = useState(0);
-  const { data: s } = useAsync(() => api.get<{ data: Summary }>('/stock/summary').then((r) => r.data), [version]);
+  const { data: s } = useAsync(
+    () => api.get<{ data: Summary }>('/stock/summary', { scope: retail ? 'retail' : undefined }).then((r) => r.data),
+    [version, retail],
+  );
   const bump = () => setVersion((v) => v + 1);
 
   return (
     <div>
       <PageHeader title={t('stock.title')} subtitle={t('stock.subtitle')} />
       {s && (
-        <section className="mb-6 grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-          <StatCard label={t('stock.totalIn')} value={formatInt(s.total_in)} sub={formatWeight(s.total_in_weight)} icon={ArrowDownToLine} tone="green" />
-          <StatCard label={t('stock.totalOut')} value={formatInt(s.total_out)} sub={formatWeight(s.total_out_weight)} icon={ArrowUpFromLine} tone="blue" />
-          <StatCard label={t('stock.available')} value={formatInt(s.available)} sub={formatWeight(s.available_weight)} icon={Boxes} tone="gold" />
-          <StatCard label={t('stock.sold')} value={formatInt(s.sold)} sub={formatWeight(s.sold_weight)} icon={ShoppingCart} tone="gold" />
-          <StatCard label={t('stock.returned')} value={formatInt(s.returned)} sub={formatWeight(s.returned_weight)} icon={RotateCcw} tone="slate" />
-          <StatCard label={t('stock.withParties')} value={formatInt(s.with_parties)} icon={Users} tone="rose" />
+        <section className={`mb-6 grid grid-cols-2 gap-3 md:grid-cols-3 ${retail ? '' : 'xl:grid-cols-6'}`}>
+          <StatCard label={t('stock.totalIn')} value={formatInt(s.total_in)} sub={formatWeight(s.total_in_weight)} icon={PackagePlus} tone="green" to="/stock?tab=history&type=inward" action={t('dashboard.viewAll')} />
+          {!retail && (
+            <StatCard label={t('stock.totalOut')} value={formatInt(s.total_out)} sub={formatWeight(s.total_out_weight)} icon={PackageMinus} tone="blue" to="/stock?tab=history&type=outward" action={t('dashboard.viewAll')} />
+          )}
+          <StatCard label={t('stock.available')} value={formatInt(s.available)} sub={formatWeight(s.available_weight)} icon={Boxes} tone="gold" to="/products" action={t('dashboard.viewAll')} />
+          <StatCard label={t('stock.sold')} value={formatInt(s.sold)} sub={formatWeight(s.sold_weight)} icon={ShoppingCart} tone="gold" to="/stock?tab=history&type=sold" action={t('dashboard.viewAll')} />
+          {!retail && (
+            <>
+              <StatCard label={t('stock.returned')} value={formatInt(s.returned)} sub={formatWeight(s.returned_weight)} icon={RotateCcw} tone="slate" to="/stock?tab=history&type=returned" action={t('dashboard.viewAll')} />
+              <StatCard label={t('stock.withParties')} value={formatInt(s.with_parties)} icon={Users} tone="rose" to="/wholesale" action={t('dashboard.viewAll')} />
+            </>
+          )}
         </section>
       )}
       <Tabs<Tab>
@@ -56,16 +70,16 @@ export default function StockPage() {
         tabs={[
           ...(isAdmin
             ? [
-                { key: 'inward' as const, label: t('stock.inward'), icon: ArrowDownToLine },
-                { key: 'outward' as const, label: t('stock.outward'), icon: ArrowUpFromLine },
+                { key: 'inward' as const, label: t('stock.inward'), icon: PackagePlus },
+                ...(retail ? [] : [{ key: 'outward' as const, label: t('stock.outward'), icon: PackageMinus }]),
               ]
             : []),
           { key: 'history', label: t('stock.history'), icon: History },
         ]}
       />
       {tab === 'inward' && isAdmin && <InwardForm onSaved={bump} />}
-      {tab === 'outward' && isAdmin && <OutwardForm onSaved={bump} preselectParty={Number(params.get('party')) || null} />}
-      {tab === 'history' && <MovementHistory version={version} />}
+      {tab === 'outward' && isAdmin && !retail && <OutwardForm onSaved={bump} preselectParty={Number(params.get('party')) || null} />}
+      {tab === 'history' && <MovementHistory key={`${historyType}-${mode}`} version={version} initialType={historyType} retail={retail} />}
       {s && tab === 'history' && s.byCategory.length > 0 && (
         <Card className="mt-5">
           <CardHeader title={t('stock.byCategory')} />
@@ -140,7 +154,7 @@ function InwardForm({ onSaved }: { onSaved: () => void }) {
 
   return (
     <Card>
-      <CardHeader title={t('stock.inward')} icon={ArrowDownToLine} />
+      <CardHeader title={t('stock.inward')} icon={PackagePlus} />
       <div className="mb-4 inline-flex rounded-lg border border-line p-0.5 text-sm">
         {(['existing', 'new'] as const).map((m) => (
           <button
@@ -256,7 +270,7 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
 
   return (
     <Card>
-      <CardHeader title={t('stock.outward')} icon={ArrowUpFromLine} />
+      <CardHeader title={t('stock.outward')} icon={PackageMinus} />
       <form onSubmit={submit} className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Select
@@ -332,7 +346,7 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
           <p className="tabular text-sm text-muted">
             {t('totals.totalWeight')}: {formatWeight(totalWeight)} · {lines.reduce((a, l) => a + num(l.quantity), 0)} {t('common.pieces')}
           </p>
-          <Button type="submit" icon={ArrowUpFromLine} loading={saving} disabled={!partyId || lineErrors.some(Boolean) || duplicate}>
+          <Button type="submit" icon={PackageMinus} loading={saving} disabled={!partyId || lineErrors.some(Boolean) || duplicate}>
             {t('wholesale.issueStock')}
           </Button>
         </div>
@@ -341,9 +355,11 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
   );
 }
 
-function MovementHistory({ version }: { version: number }) {
+function MovementHistory({ version, initialType, retail }: { version: number; initialType: string; retail: boolean }) {
   const { t, lang } = useI18n();
-  const [type, setType] = useState<MovementType | ''>('');
+  // Retail mode lists only stock inward and retail-bill movements.
+  const types: MovementType[] = retail ? ['inward', 'sold', 'returned'] : ['inward', 'outward', 'sold', 'returned'];
+  const [type, setType] = useState<MovementType | ''>(types.includes(initialType as MovementType) ? (initialType as MovementType) : '');
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const [limit, setLimit] = useState(100);
@@ -351,6 +367,7 @@ function MovementHistory({ version }: { version: number }) {
     () =>
       api.get<{ data: Movement[]; total: number }>('/stock/movements', {
         type,
+        scope: retail ? 'retail' : undefined,
         from: dateInputToIso(from),
         to: dateInputToIso(to, 1),
         limit,
@@ -386,7 +403,7 @@ function MovementHistory({ version }: { version: number }) {
           value={type}
           onChange={(e) => setType(e.target.value as MovementType | '')}
           placeholder={t('common.all')}
-          options={(['inward', 'outward', 'sold', 'returned'] as const).map((m) => ({ value: m, label: t(`movementTypes.${m}`) }))}
+          options={types.map((m) => ({ value: m, label: t(`movementTypes.${m}`) }))}
           wrapClassName="w-40"
         />
         <Input label={t('common.from')} type="date" value={from} onChange={(e) => setFrom(e.target.value)} wrapClassName="w-40" />
@@ -415,7 +432,7 @@ function MovementHistory({ version }: { version: number }) {
           },
           { key: 'q', header: t('items.quantity'), align: 'right', render: (r) => r.quantity },
           { key: 'w', header: t('invoice.weight'), align: 'right', render: (r) => num(r.weight).toFixed(3), hideSm: true },
-          { key: 'party', header: t('stock.party'), render: (r) => r.to_party_name ?? r.from_party_name ?? '—', hideSm: true },
+          ...(retail ? [] : [{ key: 'party', header: t('stock.party'), render: (r: Movement) => r.to_party_name ?? r.from_party_name ?? '—', hideSm: true }]),
           {
             key: 'ref',
             header: t('stock.reference'),

@@ -46,6 +46,10 @@ export async function rateHistory(req: Request, res: Response) {
 /** Rates are append-only: an update inserts a new row, so old invoices keep their rate. */
 export async function createRate(req: Request, res: Response) {
   const body = parseBody(createSchema, req);
+  // A rate cannot take effect in the future (2 minutes of leeway for clock differences).
+  if (body.effective_date && body.effective_date.getTime() > Date.now() + 2 * 60 * 1000) {
+    throw badRequest('future_effective_date', 'The effective date and time cannot be in the future.');
+  }
   let gold = body.gold_rate_per_gram;
   if (!gold) {
     const current = await getCurrentRate(getDb());

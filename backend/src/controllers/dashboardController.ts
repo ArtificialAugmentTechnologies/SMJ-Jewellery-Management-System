@@ -1,10 +1,18 @@
 import type { Request, Response } from 'express';
 import { sql } from 'drizzle-orm';
+import { z } from 'zod';
 import { getDb } from '../config/db.js';
+import { parseQuery } from '../middleware/validate.js';
 import { getCurrentRate } from '../services/goldRateService.js';
 
-export async function summary(_req: Request, res: Response) {
+// Optional: limit the sales figures, chart and recent bills to retail or wholesale (the app's mode switch).
+const summarySchema = z.object({ type: z.enum(['retail', 'wholesale']).optional() });
+
+export async function summary(req: Request, res: Response) {
+  const { type } = parseQuery(summarySchema, req);
   const db = getDb();
+  const onlyType = type ? sql`AND invoice_type = ${type}` : sql``;
+  const onlyTypeI = type ? sql`AND i.invoice_type = ${type}` : sql``;
   const [counts, recent, rate, monthly] = await Promise.all([
     db.execute(sql`
       SELECT
@@ -15,14 +23,17 @@ export async function summary(_req: Request, res: Response) {
         (SELECT count(*) FROM invoices WHERE invoice_type = 'retail')                      AS retail_count,
         (SELECT count(*) FROM invoices
            WHERE invoice_date >= (date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata')
-                                  AT TIME ZONE 'Asia/Kolkata'))                           AS today_count,
+                                  AT TIME ZONE 'Asia/Kolkata') ${onlyType})              AS today_count,
         (SELECT COALESCE(sum(grand_total), 0) FROM invoices WHERE invoice_type = 'retail')    AS retail_total,
         (SELECT count(*) FROM invoices WHERE invoice_type = 'wholesale')                   AS wholesale_count,
         (SELECT COALESCE(sum(grand_total), 0) FROM invoices WHERE invoice_type = 'wholesale') AS wholesale_total,
         (SELECT COALESCE(sum(grand_total), 0) FROM invoices
            WHERE invoice_date >= (date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata')
-                                  AT TIME ZONE 'Asia/Kolkata'))                           AS today_sales,
-        (SELECT COALESCE(sum(grand_total - amount_paid), 0) FROM invoices)                 AS outstanding,
+                                  AT TIME ZONE 'Asia/Kolkata') ${onlyType})              AS today_sales,
+        (SELECT COALESCE(sum(grand_total - amount_paid), 0) FROM invoices WHERE TRUE ${onlyType}) AS outstanding,
+        (SELECT count(*) FROM invoices WHERE gst_amount > 0 ${onlyType})                   AS gst_count,
+        (SELECT COALESCE(sum(gst_amount), 0) FROM invoices WHERE gst_amount > 0 ${onlyType}) AS gst_amount,
+        (SELECT COALESCE(sum(grand_total), 0) FROM invoices WHERE gst_amount > 0 ${onlyType}) AS gst_sales,
         (SELECT count(*) FROM wholesale_parties WHERE is_active)                           AS active_parties
     `),
     db.execute(sql`
@@ -32,6 +43,7 @@ export async function summary(_req: Request, res: Response) {
       FROM invoices i
       LEFT JOIN customers c ON c.id = i.customer_id
       LEFT JOIN wholesale_parties p ON p.id = i.party_id
+      WHERE TRUE ${onlyTypeI}
       ORDER BY i.invoice_date DESC, i.id DESC
       LIMIT 8
     `),
@@ -51,6 +63,7 @@ export async function summary(_req: Request, res: Response) {
       LEFT JOIN invoices i
         ON i.invoice_date >= (months.m AT TIME ZONE 'Asia/Kolkata')
        AND i.invoice_date <  ((months.m + interval '1 month') AT TIME ZONE 'Asia/Kolkata')
+       ${onlyTypeI}
       GROUP BY months.m
       ORDER BY months.m DESC
     `),

@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   BarChart3,
-  Boxes,
   Check,
   ChevronDown,
   Coins,
@@ -12,6 +11,7 @@ import {
   LogOut,
   Menu,
   Moon,
+  PackagePlus,
   Receipt,
   Settings,
   ShoppingBag,
@@ -21,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { LANGS, useI18n, type Lang } from '../../i18n';
-import { useAuth, useRate, useTheme } from '../../context/AppProviders';
+import { useAuth, useMode, useRate, useTheme, type Mode } from '../../context/AppProviders';
 import { formatMoney } from '../../lib/format';
 import { cx } from '../ui';
 import { DailyRateReminder, OPEN_RATE_REMINDER_EVENT, isRateStale } from './DailyRateReminder';
@@ -33,13 +33,14 @@ export function Logo({ size = 40 }: { size?: number }) {
   return <img src="/logo-mark.png" width={size} height={size} alt="SMJ Jewellery" className="shrink-0 rounded-lg object-cover" />;
 }
 
-const NAV = [
+/** `only` = the menu item belongs to one mode and is hidden in the other. */
+const NAV: { to: string; key: string; icon: typeof LayoutDashboard; end?: boolean; only?: Mode }[] = [
   { to: '/', key: 'nav.dashboard', icon: LayoutDashboard, end: true },
-  { to: '/retail', key: 'nav.retail', icon: ShoppingBag },
-  { to: '/wholesale', key: 'nav.wholesale', icon: Truck },
-  { to: '/customers', key: 'nav.customers', icon: Users },
+  { to: '/retail', key: 'nav.retail', icon: ShoppingBag, only: 'retail' },
+  { to: '/wholesale', key: 'nav.wholesale', icon: Truck, only: 'wholesale' },
+  { to: '/customers', key: 'nav.customers', icon: Users, only: 'retail' },
   { to: '/products', key: 'nav.products', icon: Gem },
-  { to: '/stock', key: 'nav.stock', icon: Boxes },
+  { to: '/stock', key: 'nav.stock', icon: PackagePlus },
   { to: '/gold-rate', key: 'nav.goldRate', icon: Coins },
   { to: '/billing', key: 'nav.billing', icon: Receipt },
   { to: '/reports', key: 'nav.reports', icon: BarChart3 },
@@ -136,9 +137,54 @@ export function ThemeToggle() {
   );
 }
 
+/** The page sections that belong to one mode only. */
+function modeOfPath(path: string): Mode | null {
+  if (path.startsWith('/retail') || path.startsWith('/customers')) return 'retail';
+  if (path.startsWith('/wholesale')) return 'wholesale';
+  return null;
+}
+
+/** Retail / Wholesale switch in the top bar. Switching away from a page of the other mode returns to the dashboard. */
+function ModeSwitch() {
+  const { mode, setMode } = useMode();
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const choose = (m: Mode) => {
+    if (m === mode) return;
+    setMode(m);
+    const owner = modeOfPath(location.pathname);
+    if (owner && owner !== m) navigate('/');
+  };
+  return (
+    <div role="radiogroup" aria-label={t('dashboard.switchMode')} className="flex rounded-xl border border-line bg-surface p-1 shadow-sm">
+      {([
+        ['retail', ShoppingBag],
+        ['wholesale', Truck],
+      ] as const).map(([m, Icon]) => (
+        <button
+          key={m}
+          type="button"
+          role="radio"
+          aria-checked={mode === m}
+          onClick={() => choose(m)}
+          className={cx(
+            'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors sm:px-4',
+            mode === m ? 'sidebar-gradient text-white shadow-sm' : 'text-muted hover:bg-surface-2 hover:text-ink',
+          )}
+        >
+          <Icon className="h-4 w-4" />
+          <span className="max-[420px]:hidden">{t(`invoiceTypes.${m}`)}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { t } = useI18n();
   const { user, logout } = useAuth();
+  const { mode } = useMode();
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-16 shrink-0 items-center gap-3 px-5">
@@ -150,7 +196,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       </div>
       <div className="glow-line glow-line-light" aria-hidden />
       <nav className="flex-1 space-y-0.5 overflow-y-auto px-3 py-4" aria-label={t('nav.menu')}>
-        {NAV.map(({ to, key, icon: Icon, end }) => (
+        {NAV.filter((n) => !n.only || n.only === mode).map(({ to, key, icon: Icon, end }) => (
           <NavLink
             key={to}
             to={to}
@@ -239,8 +285,15 @@ export default function AppLayout() {
   const [open, setOpen] = useState(false);
   const location = useLocation();
   const { t } = useI18n();
+  const { mode, setMode } = useMode();
 
   useEffect(() => setOpen(false), [location.pathname]);
+  // Opening a retail-only or wholesale-only page (e.g. from a link) switches the app to that mode.
+  useEffect(() => {
+    const owner = modeOfPath(location.pathname);
+    if (owner && owner !== mode) setMode(owner);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.pathname]);
 
   return (
     <div className="min-h-screen bg-bg">
@@ -280,6 +333,7 @@ export default function AppLayout() {
               <Logo size={28} />
               <span className="font-display font-semibold text-ink max-[380px]:hidden">SMJ</span>
             </div>
+            <ModeSwitch />
             <div className="ml-auto flex items-center gap-2">
               <RatePill />
               <LanguageToggle compact />

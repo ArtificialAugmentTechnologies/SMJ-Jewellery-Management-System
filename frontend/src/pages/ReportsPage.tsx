@@ -1,7 +1,7 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { BarChart3, FileDown, FileText, Play, X } from 'lucide-react';
 import { useI18n } from '../i18n';
-import { useToast } from '../context/AppProviders';
+import { useMode, useToast, type Mode } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { dateInputToIso, digitsOnly, formatDate, formatDateTime, formatMoney, num, toDateInput } from '../lib/format';
 import { downloadCsv, downloadTablePdf } from '../lib/exporters';
@@ -23,6 +23,15 @@ const REPORTS = [
 ] as const;
 type ReportName = (typeof REPORTS)[number];
 
+/** Reports that belong to one side of the business; the rest are shown in both modes. */
+const ONLY: Partial<Record<ReportName, Mode>> = {
+  'retail-sales': 'retail',
+  'customer-history': 'retail',
+  'wholesale-sales': 'wholesale',
+  'stock-outward': 'wholesale',
+  'returned-items': 'wholesale',
+};
+
 const MONEY = new Set(['gst_amount', 'retail_total', 'wholesale_total', 'discount', 'grand_total', 'amount_paid', 'gold_amount', 'making_charges', 'gold_rate', 'total_amount', 'unit_price', 'balance']);
 const WEIGHT = new Set(['total_weight', 'weight']);
 const DATES = new Set(['invoice_date', 'movement_date']);
@@ -39,7 +48,9 @@ export default function ReportsPage() {
   const [report, setReport] = useState<ReportName>('daily-sales');
   const [from, setFrom] = useState(toDateInput(monthStart));
   const [to, setTo] = useState(toDateInput());
-  const [type, setType] = useState('');
+  // Sales reports follow the Retail / Wholesale switch.
+  const { mode: type } = useMode();
+  const available = REPORTS.filter((r) => !ONLY[r] || ONLY[r] === type);
   const [mobile, setMobile] = useState('');
   const [rows, setRows] = useState<Row[] | null>(null);
   const [ranFor, setRanFor] = useState<ReportName>('daily-sales');
@@ -50,11 +61,20 @@ export default function ReportsPage() {
     setReport('daily-sales');
     setFrom(toDateInput(monthStart));
     setTo(toDateInput());
-    setType('');
     setMobile('');
     setRows(null);
     setRanFor('daily-sales');
   }
+
+  // Switching mode: drop the results, and leave a report that the new mode does not have.
+  useEffect(() => {
+    setRows(null);
+    if (ONLY[report] && ONLY[report] !== type) {
+      setReport('daily-sales');
+      setRanFor('daily-sales');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [type]);
 
   const supportsType = ['daily-sales', 'monthly-sales', 'product-sales', 'outstanding-payments'].includes(report);
 
@@ -110,7 +130,7 @@ export default function ReportsPage() {
 
   return (
     <div>
-      <PageHeader title={t('reports.title')} subtitle={t('reports.subtitle')} />
+      <PageHeader title={t('reports.title')} subtitle={`${t(`invoiceTypes.${type}`)} · ${t('reports.subtitle')}`} />
       <Card className="mb-5">
         <form onSubmit={run} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-7">
           <Select
@@ -120,23 +140,11 @@ export default function ReportsPage() {
               setReport(e.target.value as ReportName);
               setRows(null);
             }}
-            options={REPORTS.map((r) => ({ value: r, label: t(`reports.names.${r}`) }))}
+            options={available.map((r) => ({ value: r, label: t(`reports.names.${r}`) }))}
             wrapClassName="lg:col-span-2"
           />
           <Input label={t('common.from')} type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
           <Input label={t('common.to')} type="date" value={to} onChange={(e) => setTo(e.target.value)} />
-          {supportsType && (
-            <Select
-              label={t('reports.salesType')}
-              value={type}
-              onChange={(e) => setType(e.target.value)}
-              placeholder={t('common.all')}
-              options={[
-                { value: 'retail', label: t('invoiceTypes.retail') },
-                { value: 'wholesale', label: t('invoiceTypes.wholesale') },
-              ]}
-            />
-          )}
           {report === 'customer-history' && (
             <Input label={t('reports.mobileFilter')} inputMode="numeric" value={mobile} onChange={(e) => setMobile(digitsOnly(e.target.value))} />
           )}

@@ -5,7 +5,8 @@
 import { jsPDF } from 'jspdf';
 import { autoTable } from 'jspdf-autotable';
 import type { Invoice } from './types';
-import { formatAmount, formatDate, formatDateTime, num } from './format';
+import { SIGNATURE_BOX, SIGNATURE_STROKES, strokeSegments } from './signature';
+import { formatAmount, formatPercent, formatDate, formatDateTime, num } from './format';
 import { STORE } from './store';
 
 const GOLD: [number, number, number] = [184, 137, 47];
@@ -76,6 +77,11 @@ function header(doc: jsPDF, title: string, subtitle?: string) {
 
 const rs = (v: unknown) => `Rs. ${formatAmount(v)}`;
 
+function pdfPct(label: string, part: unknown, whole: unknown) {
+  const pct = formatPercent(part, whole);
+  return pct ? `${label} (${pct})` : label;
+}
+
 export function buildInvoicePdf(inv: Invoice) {
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   const w = doc.internal.pageSize.getWidth();
@@ -105,7 +111,7 @@ export function buildInvoicePdf(inv: Invoice) {
 
   autoTable(doc, {
     startY: 64,
-    head: [['#', 'Product', 'Category', 'Weight (g)', 'Qty', 'Rate/g', 'Gold Amount', 'Making', 'Discount', 'Total']],
+    head: [['#', 'Product', 'Category', 'Weight (g)', 'Qty', 'Rate/g', 'Amt', 'Making', 'Discount', 'Total']],
     body: inv.items.map((it, i) => [
       i + 1,
       it.productName + (it.description ? `\n${it.description}` : ''),
@@ -115,7 +121,8 @@ export function buildInvoicePdf(inv: Invoice) {
       formatAmount(it.goldRate),
       formatAmount(it.goldAmount),
       formatAmount(it.makingCharges),
-      formatAmount(it.discount),
+      num(it.discount) ? `${formatAmount(it.discount)}
+(${formatPercent(it.discount, num(it.goldAmount) + num(it.makingCharges))})` : '-',
       formatAmount(it.totalAmount),
     ]),
     theme: 'grid',
@@ -141,9 +148,12 @@ export function buildInvoicePdf(inv: Invoice) {
     ['Gold Amount', rs(inv.goldAmount)],
     ['Making Charges', rs(inv.makingCharges)],
     ['Subtotal', rs(inv.subtotal)],
-    ['Item Discounts', `- ${rs(inv.itemDiscount)}`],
-    ['Invoice Discount', `- ${rs(inv.overallDiscount)}`],
+    [pdfPct('Item Discounts', inv.itemDiscount, inv.subtotal), `- ${rs(inv.itemDiscount)}`],
   ];
+  if (num(inv.overallDiscount) > 0) {
+    rows.push([pdfPct('Invoice Discount', inv.overallDiscount, num(inv.subtotal) - num(inv.itemDiscount)), `- ${rs(inv.overallDiscount)}`]);
+    if (num(inv.itemDiscount) > 0) rows.push([pdfPct('Total Discount', inv.discount, inv.subtotal), `- ${rs(inv.discount)}`]);
+  }
   if (num(inv.gstAmount) > 0) {
     const half = num(inv.gstRate) / 2;
     const c = Math.round(num(inv.gstAmount) * 100);
@@ -171,8 +181,14 @@ export function buildInvoicePdf(inv: Invoice) {
   y += 6;
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
-  doc.text(`Paid: ${rs(inv.amountPaid)}`, w - 80, y);
-  doc.text(`Balance: ${rs(num(inv.grandTotal) - num(inv.amountPaid))}`, w - 14, y, { align: 'right' });
+  doc.text('Paid', w - 80, y);
+  doc.text(rs(inv.amountPaid), w - 14, y, { align: 'right' });
+  if (inv.invoiceType === 'wholesale') {
+    // Balance due is shown on wholesale bills only.
+    y += 5;
+    doc.text('Balance Due', w - 80, y);
+    doc.text(rs(num(inv.grandTotal) - num(inv.amountPaid)), w - 14, y, { align: 'right' });
+  }
 
   if (inv.notes) {
     doc.setFontSize(8.5);
@@ -188,6 +204,18 @@ export function buildInvoicePdf(inv: Invoice) {
   doc.setTextColor(110, 100, 80);
   doc.text('Customer Signature', 14, bottom + 5);
   doc.text('Authorised Signatory', w - 14, bottom + 5, { align: 'right' });
+  // Sample signature (placeholder) above the signatory line: 160 x 50 units drawn 40 x 12.5 mm.
+  const scale = 40 / SIGNATURE_BOX.width;
+  const sigLeft = w - 14 - 40;
+  const sigTop = bottom - 1 - SIGNATURE_BOX.height * scale;
+  doc.setDrawColor(70, 40, 110);
+  doc.setLineWidth(0.4);
+  doc.setLineCap('round');
+  doc.setLineJoin('round');
+  for (const s of SIGNATURE_STROKES) {
+    doc.lines(strokeSegments(s), sigLeft + s.start[0] * scale, sigTop + s.start[1] * scale, [scale, scale], 'S');
+  }
+  doc.setLineWidth(0.2);
   doc.setTextColor(...GOLD);
   doc.text(`Thank you for shopping with ${STORE.name}!`, w / 2, bottom + 13, { align: 'center' });
   if (inv.createdByName) {

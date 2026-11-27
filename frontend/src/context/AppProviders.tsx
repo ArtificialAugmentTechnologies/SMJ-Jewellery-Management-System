@@ -203,3 +203,35 @@ export function useRate() {
   if (!ctx) throw new Error('useRate outside provider');
   return ctx;
 }
+
+/* ------------------------------------------------------------------ Mode --- */
+
+/** Which side of the business the app is showing. The whole UI follows it; default is retail. */
+export type Mode = 'retail' | 'wholesale';
+const MODE_KEY = 'smj.mode';
+const ModeContext = createContext<{ mode: Mode; setMode: (m: Mode) => void } | null>(null);
+
+export function ModeProvider({ children }: { children: ReactNode }) {
+  const [mode, setModeState] = useState<Mode>(() => {
+    try {
+      return localStorage.getItem(MODE_KEY) === 'wholesale' ? 'wholesale' : 'retail';
+    } catch {
+      return 'retail';
+    }
+  });
+  const setMode = useCallback((m: Mode) => {
+    setModeState(m);
+    try {
+      localStorage.setItem(MODE_KEY, m);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+  return <ModeContext.Provider value={useMemo(() => ({ mode, setMode }), [mode, setMode])}>{children}</ModeContext.Provider>;
+}
+
+export function useMode() {
+  const ctx = useContext(ModeContext);
+  if (!ctx) throw new Error('useMode outside provider');
+  return ctx;
+}
