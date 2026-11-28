@@ -136,7 +136,12 @@ CREATE TABLE invoices (
     discount              NUMERIC(14, 2) NOT NULL DEFAULT 0,
     gst_rate              NUMERIC(5, 2)  NOT NULL DEFAULT 0,
     gst_amount            NUMERIC(14, 2) NOT NULL DEFAULT 0,
-    grand_total           NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    gst_type              VARCHAR(10)    NOT NULL DEFAULT 'none',   -- none | cgst_sgst (Tamil Nadu) | igst (other state)
+    seller_gstin          VARCHAR(15),                              -- shop GSTIN printed under the logo
+    customer_gstin        VARCHAR(15),                              -- customer GSTIN printed beside the date
+    exchange_items        JSONB          NOT NULL DEFAULT '[]'::jsonb, -- old items taken in exchange
+    exchange_amount       NUMERIC(14, 2) NOT NULL DEFAULT 0,           -- their value, deducted from the bill
+    grand_total          NUMERIC(14, 2) NOT NULL DEFAULT 0,
     amount_paid           NUMERIC(14, 2) NOT NULL DEFAULT 0,
     payment_status        VARCHAR(10)    NOT NULL DEFAULT 'unpaid',
     notes                 TEXT,
@@ -155,8 +160,13 @@ CREATE TABLE invoices (
     ),
     CONSTRAINT invoices_discount_sum_chk CHECK (discount = item_discount + overall_discount),
     CONSTRAINT invoices_gst_chk CHECK (gst_rate >= 0 AND gst_rate <= 28 AND gst_amount >= 0),
-    -- GST (optional) is charged on the taxable value: subtotal - discount
-    CONSTRAINT invoices_total_chk CHECK (grand_total = subtotal - discount + gst_amount),
+    CONSTRAINT invoices_gst_type_chk CHECK (
+        gst_type IN ('none', 'cgst_sgst', 'igst')
+        AND ((gst_type = 'none') = (gst_rate = 0))
+    ),
+    CONSTRAINT invoices_exchange_chk CHECK (exchange_amount >= 0 AND jsonb_typeof(exchange_items) = 'array'),
+    -- GST (optional) is charged on the taxable value: subtotal - discount; old-item exchange is then deducted
+    CONSTRAINT invoices_total_chk CHECK (grand_total = subtotal - discount + gst_amount - exchange_amount),
     CONSTRAINT invoices_paid_chk CHECK (amount_paid >= 0 AND amount_paid <= grand_total)
 );
 CREATE INDEX invoices_customer_idx ON invoices (customer_id);

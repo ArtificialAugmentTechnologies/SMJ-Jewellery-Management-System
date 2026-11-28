@@ -4,6 +4,27 @@ export type Metal = 'gold' | 'silver';
 export type PartyType = 'party' | 'shopkeeper' | 'line_member';
 export type PaymentStatus = 'paid' | 'partial' | 'unpaid';
 export type PaymentMethod = 'cash' | 'card' | 'upi' | 'bank_transfer' | 'cheque' | 'other';
+export type GstType = 'none' | 'cgst_sgst' | 'igst';
+/** GST on jewellery: 3% (CGST 1.5% + SGST 1.5% within Tamil Nadu, or IGST 3% for other states). */
+export const GST_RATE = '3';
+export const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+/** Older invoices have no gst_type; any GST on them was CGST + SGST. */
+export const gstTypeOf = (inv: { gstType?: GstType; gstRate: string }): GstType =>
+  Number(inv.gstRate) > 0 ? (inv.gstType && inv.gstType !== 'none' ? inv.gstType : 'cgst_sgst') : 'none';
+/** Old item the customer gives in exchange. net_weight = weight − less_weight; amount = net × touch% × rate / 100. */
+export interface ExchangeItem {
+  item_name: string;
+  category?: Category | null;
+  metal?: Metal | null;
+  product_id?: number | null;
+  description: string | null;
+  weight: string;
+  less_weight: string;
+  net_weight: string;
+  touch: string;
+  rate: string;
+  amount: string;
+}
 export type MovementType = 'inward' | 'outward' | 'sold' | 'returned';
 
 export const CATEGORIES: Category[] = ['Tumbler', 'Chain', 'Anklet', 'Ring'];
@@ -125,6 +146,13 @@ export interface Invoice {
   discount: string;
   gstRate: string;
   gstAmount: string;
+  /** 'cgst_sgst' = Tamil Nadu (split half/half), 'igst' = other state. Missing on older data = by rate. */
+  gstType?: GstType;
+  sellerGstin?: string | null;
+  customerGstin?: string | null;
+  /** Old items taken in exchange; their total (exchangeAmount) is already deducted from grandTotal. */
+  exchangeItems?: ExchangeItem[];
+  exchangeAmount?: string;
   grandTotal: string;
   amountPaid: string;
   paymentStatus: PaymentStatus;

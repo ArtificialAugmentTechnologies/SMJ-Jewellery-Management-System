@@ -39,6 +39,19 @@ export function discountPaise(base: bigint, value: string, mode: DiscountMode) {
 }
 export const mgToNumber = (mg: bigint) => Number(mg) / 1000;
 
+/**
+ * Old item taken in exchange (mirrors the server):
+ *   net weight = weight − less weight;  value = net weight × touch % × rate ÷ 100
+ */
+export function calcExchange(e: { weight: string; less_weight: string; touch: string; rate: string }) {
+  const netWeightMg = toMg(e.weight || '0') - toMg(e.less_weight || '0');
+  const touchX100 = toPaise(e.touch || '0'); // 92.5 % -> 9250
+  const ratePaise = toPaise(e.rate || '0');
+  const den = 10_000_000n; // 1000 mg/g × 100 × 100 %
+  const amount = netWeightMg > 0n ? (netWeightMg * touchX100 * ratePaise * 2n + den) / (den * 2n) : 0n;
+  return { netWeightMg, amount };
+}
+
 export interface DraftLine {
   weight: string;
   quantity: string | number;

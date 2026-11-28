@@ -11,7 +11,23 @@ import {
   boolean,
   numeric,
   timestamp,
+  jsonb,
 } from 'drizzle-orm/pg-core';
+
+/** One old item taken in exchange, as stored on the invoice. */
+export interface ExchangeItemRow {
+  item_name: string;
+  category?: string | null;
+  metal?: string | null;
+  product_id?: number | null;
+  description: string | null;
+  weight: string;
+  less_weight: string;
+  net_weight: string;
+  touch: string;
+  rate: string;
+  amount: string;
+}
 
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
 
@@ -89,6 +105,13 @@ export const invoices = pgTable('invoices', {
   discount: numeric('discount', { precision: 14, scale: 2 }).notNull().default('0'),
   gstRate: numeric('gst_rate', { precision: 5, scale: 2 }).notNull().default('0'),
   gstAmount: numeric('gst_amount', { precision: 14, scale: 2 }).notNull().default('0'),
+  /** 'none' | 'cgst_sgst' (Tamil Nadu) | 'igst' (other state). */
+  gstType: varchar('gst_type', { length: 10 }).notNull().default('none'),
+  sellerGstin: varchar('seller_gstin', { length: 15 }),
+  customerGstin: varchar('customer_gstin', { length: 15 }),
+  /** Old items taken in exchange: { item_name, description, weight, less_weight, net_weight, touch, rate, amount }[]. */
+  exchangeItems: jsonb('exchange_items').$type<ExchangeItemRow[]>().notNull().default([]),
+  exchangeAmount: numeric('exchange_amount', { precision: 14, scale: 2 }).notNull().default('0'),
   grandTotal: numeric('grand_total', { precision: 14, scale: 2 }).notNull().default('0'),
   amountPaid: numeric('amount_paid', { precision: 14, scale: 2 }).notNull().default('0'),
   paymentStatus: varchar('payment_status', { length: 10 }).notNull().default('unpaid'),

@@ -2,7 +2,7 @@ import { useI18n } from '../../i18n';
 import { SIGNATURE_BOX, SIGNATURE_STROKES, strokePath } from '../../lib/signature';
 import { formatDateTime, formatMoney, formatPercent, formatWeight, num } from '../../lib/format';
 import { STORE } from '../../lib/store';
-import type { Invoice } from '../../lib/types';
+import { gstTypeOf, type Invoice } from '../../lib/types';
 import { PaymentBadge } from '../badges';
 import { Logo } from '../layout/AppLayout';
 import { cx } from '../ui';
@@ -23,7 +23,7 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
             <p className="text-xs text-muted">
               {[STORE.address, STORE.phone, STORE.email].filter(Boolean).join(' · ')}
             </p>
-            {STORE.gstin && <p className="text-xs text-muted">GSTIN: {STORE.gstin}</p>}
+            {invoice.sellerGstin && <p className="text-xs font-medium text-ink">GSTIN: {invoice.sellerGstin}</p>}
           </div>
         </div>
         <div className="text-right">
@@ -52,11 +52,13 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
           <p className="text-muted">
             {t('invoice.date')}: <span className="font-medium text-ink">{formatDateTime(invoice.invoiceDate, lang)}</span>
           </p>
+          {invoice.customerGstin && (
+            <p className="text-muted">
+              {t('totals.customerGstin')}: <span className="font-medium text-ink">{invoice.customerGstin}</span>
+            </p>
+          )}
           <p className="text-muted">
             {t('payment.status')}: <PaymentBadge status={invoice.paymentStatus} />
-          </p>
-          <p className="mt-1 text-xs text-muted">
-            {t('invoice.rateNote', { gold: num(invoice.goldRatePerGram).toFixed(2), silver: num(invoice.silverRatePerGram).toFixed(2) })}
           </p>
         </div>
       </section>
@@ -109,6 +111,46 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
         </table>
       </div>
 
+      {/* Old items taken in exchange. */}
+      {!!invoice.exchangeItems?.length && (
+        <div className="mt-4 overflow-x-auto">
+          <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">{t('exchange.title')}</p>
+          <table className="w-full min-w-[640px] text-sm">
+            <thead>
+              <tr className="border-y border-line bg-surface-2/70 text-xs uppercase tracking-wide text-muted">
+                <th className="px-2 py-2 text-left">{t('invoice.sNo')}</th>
+                <th className="px-2 py-2 text-left">{t('exchange.itemName')}</th>
+                <th className="px-2 py-2 text-right">{t('exchange.weight')}</th>
+                <th className="px-2 py-2 text-right">{t('exchange.lessWeight')}</th>
+                <th className="px-2 py-2 text-right">{t('exchange.netWeight')}</th>
+                <th className="px-2 py-2 text-right">{t('exchange.touch')}</th>
+                <th className="px-2 py-2 text-right">{t('exchange.rate')}</th>
+                <th className="px-2 py-2 text-right">{t('exchange.value')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invoice.exchangeItems.map((e, i) => (
+                <tr key={i} className="border-b border-line align-top">
+                  <td className="px-2 py-2 text-muted">{i + 1}</td>
+                  <td className="px-2 py-2">
+                    <p className="font-medium text-ink">{e.item_name}</p>
+                    <p className="text-xs text-muted">
+                      {[e.category && t(`categories.${e.category}`), e.metal && t(`metals.${e.metal}`), e.description].filter(Boolean).join(' · ')}
+                    </p>
+                  </td>
+                  <td className="tabular px-2 py-2 text-right">{num(e.weight).toFixed(3)}</td>
+                  <td className="tabular px-2 py-2 text-right">{num(e.less_weight).toFixed(3)}</td>
+                  <td className="tabular px-2 py-2 text-right">{num(e.net_weight).toFixed(3)}</td>
+                  <td className="tabular px-2 py-2 text-right">{num(e.touch)}%</td>
+                  <td className="tabular px-2 py-2 text-right">{formatMoney(e.rate)}</td>
+                  <td className="tabular px-2 py-2 text-right font-semibold text-ink">{formatMoney(e.amount)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       <section className="mt-4 flex flex-col-reverse gap-6 sm:flex-row sm:justify-between">
         <div className="text-sm text-muted sm:max-w-xs">
           {invoice.notes && (
@@ -140,8 +182,20 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
           {num(invoice.gstAmount) > 0 && (
             <>
               <Row label={t('totals.taxable')} value={formatMoney(num(invoice.subtotal) - num(invoice.discount))} />
-              <Row label={`${t('totals.cgst')} (${num(invoice.gstRate) / 2}%)`} value={formatMoney(cgst(invoice))} />
-              <Row label={`${t('totals.sgst')} (${num(invoice.gstRate) / 2}%)`} value={formatMoney(num(invoice.gstAmount) - cgst(invoice))} />
+              {gstTypeOf(invoice) === 'igst' ? (
+                <Row label={`${t('totals.igst')} (${num(invoice.gstRate)}%)`} value={formatMoney(invoice.gstAmount)} />
+              ) : (
+                <>
+                  <Row label={`${t('totals.cgst')} (${num(invoice.gstRate) / 2}%)`} value={formatMoney(cgst(invoice))} />
+                  <Row label={`${t('totals.sgst')} (${num(invoice.gstRate) / 2}%)`} value={formatMoney(num(invoice.gstAmount) - cgst(invoice))} />
+                </>
+              )}
+            </>
+          )}
+          {num(invoice.exchangeAmount) > 0 && (
+            <>
+              <Row label={t('exchange.newItems')} value={formatMoney(num(invoice.grandTotal) + num(invoice.exchangeAmount))} />
+              <Row label={t('exchange.oldItems')} value={`− ${formatMoney(invoice.exchangeAmount)}`} />
             </>
           )}
           <div className="flex justify-between border-t-2 border-gold-400 pt-2 text-base font-semibold text-ink">
@@ -149,6 +203,18 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
             <dd>{formatMoney(invoice.grandTotal)}</dd>
           </div>
           <Row label={t('payment.paid')} value={formatMoney(invoice.amountPaid)} />
+          {/* How the bill was paid, e.g. Cash ₹1,000 + GPay / UPI ₹520 (oldest first). */}
+          {[...invoice.payments]
+            .sort((a, b) => a.id - b.id)
+            .map((p) => (
+              <div key={p.id} className="flex justify-between pl-3 text-xs">
+                <dt className="text-muted">
+                  {t(`paymentMethods.${p.paymentMethod}`)}
+                  {p.paymentReference ? ` · ${p.paymentReference}` : ''}
+                </dt>
+                <dd className="text-ink">{formatMoney(p.amount)}</dd>
+              </div>
+            ))}
           {/* Balance due is shown on wholesale bills only. */}
           {invoice.invoiceType === 'wholesale' && (
             <Row label={t('payment.balance')} value={formatMoney(balance)} strong={balance > 0} />

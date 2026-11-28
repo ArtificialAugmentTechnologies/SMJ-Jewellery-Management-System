@@ -24,15 +24,67 @@ const paymentSchema = z.object({
   reference: v.optionalText(120),
 });
 
+const exchangeSchema = z.object({
+  item_name: z.string().trim().min(1, 'Enter the old item name').max(150),
+  category: z.enum(CATEGORIES).optional().nullable(),
+  metal: z.enum(METALS).optional().nullable(),
+  /** Shop product it matches (name only; stock is not changed). */
+  product_id: z.coerce.number().int().positive().optional().nullable(),
+  description: v.optionalText(500),
+  weight: v.decimal(3, { positive: true, max: 100_000 }),
+  less_weight: v.decimal(3, { max: 100_000 }).default('0'),
+  touch: v.decimal(2, { positive: true, max: 100 }),
+  rate: v.decimal(2, { positive: true, max: 10_000_000 }),
+});
+
+const GST_TYPES =['none', 'cgst_sgst', 'igst'] as const;
+const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const gstin = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .refine((s) => s === '' || GSTIN_RE.test(s), 'Enter a valid 15-character GSTIN')
+  .transform((s) => s || null)
+  .optional()
+  .nullable();
+
+/** GST fields for the service. A GST type with no rate uses 3% (GST on jewellery). */
+function gstOf(body: { gst_rate: string; gst_type?: (typeof GST_TYPES)[number]; seller_gstin?: string | null; customer_gstin?: string | null }) {
+  const type = body.gst_type ?? (Number(body.gst_rate) > 0 ? 'cgst_sgst' : 'none');
+  const rate = type === 'none' ? '0' : Number(body.gst_rate) > 0 ? body.gst_rate : '3';
+  return { gstType: type, gstRate: rate, sellerGstin: body.seller_gstin ?? null, customerGstin: body.customer_gstin ?? null };
+}
+
 const baseInvoiceSchema = {
   gold_rate_id: z.coerce.number().int().positive().optional().nullable(),
   items: z.array(itemSchema).min(1, 'Add at least one product').max(100),
   overall_discount: v.decimal(2, { max: 1_000_000_000 }).default('0'),
   /** Optional GST %, 0 = no GST. Indian GST on jewellery is 3%. */
   gst_rate: v.decimal(2, { max: 28 }).default('0'),
+  /** CGST + SGST for Tamil Nadu customers, IGST for other states. Defaults from gst_rate when absent. */
+  gst_type: z.enum(GST_TYPES).optional(),
+  /** Shop's GSTIN (printed under the logo) and the customer's (printed beside the date). */
+  seller_gstin: gstin,
+  customer_gstin: gstin,
+  /** Single payment (older clients). */
   payment: paymentSchema.optional().nullable(),
+  /** Split payment, e.g. part cash + part UPI/GPay. Takes precedence over `payment`. */
+  payments: z.array(paymentSchema).max(10).optional().nullable(),
   notes: v.optionalText(1000),
+  /** Bill date; defaults to now. May be a future date when the customer asks for one. */
+  invoice_date: v.dateTime,
+  /** Old items the customer hands in; their value is deducted from the bill. */
+  exchange_items: z.array(exchangeSchema).max(20).optional(),
 };
+
+type PaymentBody = z.infer<typeof paymentSchema>;
+/** Normalises `payments` / legacy `payment` into one list (undefined = not given). */
+function paymentsOf(body: { payment?: PaymentBody | null; payments?: PaymentBody[] | null }) {
+  if (body.payments) return body.payments;
+  if (body.payment) return [body.payment];
+  if (body.payment === null || body.payments === null) return [];
+  return undefined;
+}
 
 const retailSchema = z.object({ customer_id: z.coerce.number().int().positive(), ...baseInvoiceSchema });
 const wholesaleSchema = z.object({ party_id: z.coerce.number().int().positive(), ...baseInvoiceSchema });
@@ -47,9 +99,11 @@ export async function createRetailInvoice(req: Request, res: Response) {
       goldRateId: body.gold_rate_id,
       items: body.items,
       overallDiscount: body.overall_discount,
-      gstRate: body.gst_rate,
-      payment: body.payment,
+      ...gstOf(body),
+      payments: paymentsOf(body),
       notes: body.notes,
+      invoiceDate: body.invoice_date,
+      exchangeItems: body.exchange_items,
       userId: req.user!.id,
     }),
   );
@@ -66,9 +120,11 @@ export async function createWholesaleInvoice(req: Request, res: Response) {
       goldRateId: body.gold_rate_id,
       items: body.items,
       overallDiscount: body.overall_discount,
-      gstRate: body.gst_rate,
-      payment: body.payment,
+      ...gstOf(body),
+      payments: paymentsOf(body),
       notes: body.notes,
+      invoiceDate: body.invoice_date,
+      exchangeItems: body.exchange_items,
       userId: req.user!.id,
     }),
   );
@@ -87,9 +143,11 @@ export async function editInvoice(req: Request, res: Response) {
     updateInvoice(tx, id, {
       items: body.items,
       overallDiscount: body.overall_discount,
-      gstRate: body.gst_rate,
-      payment: body.payment,
+      ...gstOf(body),
+      payments: paymentsOf(body),
       notes: body.notes,
+      invoiceDate: body.invoice_date,
+      exchangeItems: body.exchange_items,
       userId: req.user!.id,
     }),
   );

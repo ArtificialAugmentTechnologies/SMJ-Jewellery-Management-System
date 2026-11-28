@@ -17,7 +17,7 @@ import {
 import { useI18n } from '../../i18n';
 import { useAuth, useRate, useToast } from '../../context/AppProviders';
 import { api, ApiError } from '../../lib/api';
-import { calcLine, discountPaise, mgToNumber, paiseToNumber, paiseToString, toPaise, type DiscountMode } from '../../lib/money';
+import { calcExchange, calcLine, discountPaise, mgToNumber, paiseToNumber, paiseToString, toPaise, type DiscountMode } from '../../lib/money';
 import { formatMoney, formatPercent, formatWeight } from '../../lib/format';
 import { downloadInvoicePdf } from '../../lib/exporters';
 import {
@@ -29,10 +29,15 @@ import {
   type Invoice,
   type Metal,
   type PaymentMethod,
+  GST_RATE,
+  GSTIN_RE,
+  gstTypeOf,
+  type GstType,
   type Product,
 } from '../../lib/types';
 import { Alert, Button, Card, CardHeader, Input, Select, Textarea, UnitToggle, cx } from '../ui';
 import InvoiceView from './InvoiceView';
+import { STORE } from '../../lib/store';
 
 /* ------------------------------------------------------------- Stepper --- */
 
@@ -106,7 +111,7 @@ type LineCalc = ReturnType<typeof computeLine>;
  * Bill totals. A percentage invoice discount applies to the amount after item discounts.
  * Optional GST applies to the taxable value (after all discounts). Mirrors the server calculation.
  */
-function computeTotals(lines: LineCalc[], overallValue: string, overallMode: DiscountMode, gstRate: string | null) {
+function computeTotals(lines: LineCalc[], overallValue: string, overallMode: DiscountMode, gstRate: string | null, exchange = 0n) {
   const sum = (f: (c: LineCalc) => bigint) => lines.reduce((a, c) => a + f(c), 0n);
   const goldAmount = sum((c) => c.goldAmount);
   const making = sum((c) => c.making);
@@ -127,7 +132,11 @@ function computeTotals(lines: LineCalc[], overallValue: string, overallMode: Dis
     taxable,
     gstRate: gstRate ?? '0',
     gst,
-    grandTotal: taxable + gst,
+    /** New items total, before the old-item exchange is deducted. */
+    billTotal: taxable + gst,
+    exchange,
+    /** What the customer pays: bill total − old items. */
+    grandTotal: taxable + gst - exchange,
   };
 }
 
@@ -149,7 +158,37 @@ export type BillTotals = ReturnType<typeof computeTotals>;
 
 const pctTooHigh = (value: string, mode: DiscountMode) => mode === 'percent' && Number(value || 0) > 100;
 
-type PayMode = 'full' | 'partial' | 'unpaid';
+type PayMode = 'full' | 'partial';
+
+/** One part of the payment, e.g. ₹5,000 cash + ₹6,200 UPI/GPay. */
+interface DraftExchange {
+  key: number;
+  category: Category | '';
+  metal: Metal;
+  /** Product picked from the shop's list (used for the name only; stock is not changed). */
+  product_id: number | null;
+  /** Picked product's name; empty = the category name is used. */
+  item_name: string;
+  description: string;
+  weight: string;
+  /** Grams the manager deducts (stones, dirt, wastage). */
+  less_weight: string;
+  /** Purity %, decimals allowed (e.g. 92.5). */
+  touch: string;
+  /** Rate per gram typed for the old item (not today's rate automatically). */
+  rate: string;
+  /** Saved (calculation done): shown as a summary line and counted in the bill. */
+  saved: boolean;
+  /** Save was pressed with missing values: show every field error. */
+  tried: boolean;
+}
+
+interface PaySplit {
+  key: number;
+  method: PaymentMethod;
+  amount: string;
+  reference: string;
+}
 
 const emptyItem = (category: Category | '' = ''): Omit<DraftItem, 'key' | 'category'> & { category: Category | '' } => ({
   product_id: null,
@@ -182,10 +221,32 @@ const itemsFromInvoice = (inv: Invoice): DraftItem[] =>
     discount_mode: 'amount',
   }));
 
+/** Local calendar date as YYYY-MM-DD (what a date input uses). */
+const toYmd = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** The chosen bill date, keeping the time of day of the original bill (or now for a new one). */
+function billDateIso(ymd: string, original?: string) {
+  const d = original ? new Date(original) : new Date();
+  const [y, m, day] = ymd.split("-").map(Number);
+  if (y && m && day) d.setFullYear(y, m - 1, day);
+  return d.toISOString();
+}
+
+const SELLER_GSTIN_KEY = 'smj.sellerGstin';
+/** The shop GSTIN typed last time (so it is entered once), else the one configured for the store. */
+function rememberedSellerGstin() {
+  try {
+    return localStorage.getItem(SELLER_GSTIN_KEY) || STORE.gstin;
+  } catch {
+    return STORE.gstin;
+  }
+}
+
 function payModeOf(inv: Invoice): PayMode {
   const paid = Number(inv.amountPaid);
   if (paid > 0 && paid >= Number(inv.grandTotal)) return 'full';
-  return paid > 0 ? 'partial' : 'unpaid';
+  return 'partial'; // also covers a bill with nothing paid yet
 }
 
 /* ----------------------------------------------------------- Component --- */
@@ -249,13 +310,73 @@ export default function BillingFlow({
     editInvoice && Number(editInvoice.overallDiscount) ? String(Number(editInvoice.overallDiscount)) : '',
   );
   const overallMode: DiscountMode = 'amount';
-  const [gstOn, setGstOn] = useState(() => !!editInvoice && Number(editInvoice.gstRate) > 0);
-  const [gstRate, setGstRate] = useState(() => (editInvoice && Number(editInvoice.gstRate) > 0 ? String(Number(editInvoice.gstRate)) : '18'));
+  const [gstType, setGstType] = useState<GstType>(() => (editInvoice ? gstTypeOf(editInvoice) : 'none'));
+  // GST numbers printed on the bill: the shop's (under the logo) and the customer's (beside the date).
+  const [sellerGstinOn, setSellerGstinOn] = useState(() => !!editInvoice?.sellerGstin);
+  const [sellerGstin, setSellerGstin] = useState(() => editInvoice?.sellerGstin ?? rememberedSellerGstin());
+  const [customerGstinOn, setCustomerGstinOn] = useState(() => !!editInvoice?.customerGstin);
+  const [customerGstin, setCustomerGstin] = useState(() => editInvoice?.customerGstin ?? '');
   const [payMode, setPayMode] = useState<PayMode>(() => (editInvoice ? payModeOf(editInvoice) : 'full'));
-  const [payAmount, setPayAmount] = useState(() => (editInvoice && Number(editInvoice.amountPaid) ? String(Number(editInvoice.amountPaid)) : ''));
-  const [payMethod, setPayMethod] = useState<PaymentMethod>(() => editInvoice?.payments[0]?.paymentMethod ?? 'cash');
-  const [payRef, setPayRef] = useState(() => editInvoice?.payments[0]?.paymentReference ?? '');
+  const [splits, setSplits] = useState<PaySplit[]>(() =>
+    editInvoice && editInvoice.payments.length
+      ? // Oldest first, so the bill reads in the order the money came in.
+        // On a fully paid bill the last amount is left empty so it keeps following the total.
+        [...editInvoice.payments].reverse().map((p, i, all) => ({
+          key: keySeq++,
+          method: p.paymentMethod,
+          amount: payModeOf(editInvoice) === 'full' && i === all.length - 1 ? '' : String(Number(p.amount)),
+          reference: p.paymentReference ?? '',
+        }))
+      : [{ key: keySeq++, method: 'cash', amount: '', reference: '' }],
+  );
+  const updateSplit = (key: number, patch: Partial<PaySplit>) =>
+    setSplits((list) => list.map((s) => (s.key === key ? { ...s, ...patch } : s)));
   const [notes, setNotes] = useState(() => editInvoice?.notes ?? '');
+  // Bill date (YYYY-MM-DD). Normally today; can be changed when the customer asks for another date.
+  const [billDate, setBillDate] = useState(() => toYmd(editInvoice ? new Date(editInvoice.invoiceDate) : new Date()));
+  // Old items the customer gives in exchange; their value comes off the bill.
+  const [exchanges, setExchanges] = useState<DraftExchange[]>(() =>
+    (editInvoice?.exchangeItems ?? []).map((e) => ({
+      key: keySeq++,
+      category: e.category ?? '',
+      metal: e.metal ?? 'silver',
+      product_id: e.product_id ?? null,
+      // Without a picked product the name was just the category; it is rebuilt from the category.
+      item_name: e.product_id ? e.item_name : '',
+      description: e.description ?? '',
+      weight: String(Number(e.weight)),
+      less_weight: Number(e.less_weight) ? String(Number(e.less_weight)) : '',
+      touch: String(Number(e.touch)),
+      rate: String(Number(e.rate)),
+      saved: true,
+      tried: false,
+    })),
+  );
+  const updateExchange = (key: number, patch: Partial<DraftExchange>) =>
+    setExchanges((list) => list.map((e) => (e.key === key ? { ...e, ...patch } : e)));
+  const addExchange = () =>
+    setExchanges((list) => [
+      ...list,
+      { key: keySeq++, category: '', metal: 'silver', product_id: null, item_name: '', description: '', weight: '', less_weight: '', touch: '', rate: '', saved: false, tried: false },
+    ]);
+  const removeExchange = (key: number) => setExchanges((list) => list.filter((e) => e.key !== key));
+  // Shop products per category for the old item's "Pick from stock" list (loaded once per category).
+  const [exchangeStock, setExchangeStock] = useState<Partial<Record<Category, Product[]>>>({});
+  useEffect(() => {
+    const needed = [...new Set(exchanges.map((e) => e.category))].filter((c): c is Category => !!c && !(c in exchangeStock));
+    for (const c of needed) {
+      setExchangeStock((s) => ({ ...s, [c]: [] }));
+      api
+        .get<{ data: Product[] }>('/products', { category: c })
+        .then((r) => setExchangeStock((s) => ({ ...s, [c]: r.data })))
+        .catch(() => undefined);
+    }
+  }, [exchanges, exchangeStock]);
+  /** Name printed for an old item: the picked product, else the category. */
+  const exchangeName = (e: DraftExchange) => e.item_name.trim() || (e.category ? t(`categories.${e.category}`) : '');
+  const exchangeCalcs = useMemo(() => exchanges.map((e) => calcExchange(e)), [exchanges]);
+  // Only saved old items count towards the bill.
+  const exchangeTotal = exchangeCalcs.reduce((a, c, i) => (exchanges[i].saved ? a + c.amount : a), 0n);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<Invoice | null>(null);
 
@@ -279,17 +400,82 @@ export default function BillingFlow({
     [items, rate],
   );
   const totals = useMemo(
-    () => computeTotals(lineCalcs, overallDiscount, overallMode, gstOn ? gstRate || '0' : null),
-    [lineCalcs, overallDiscount, overallMode, gstOn, gstRate],
+    () => computeTotals(lineCalcs, overallDiscount, overallMode, gstType !== 'none' ? GST_RATE : null, exchangeTotal),
+    [lineCalcs, overallDiscount, overallMode, gstType, exchangeTotal],
   );
-  const gstError = gstOn && !(Number(gstRate) > 0 && Number(gstRate) <= 28) ? t('totals.gstInvalid') : null;
+  // Per old item problems (by key); the bill can't go on until they're fixed.
+  const exchangeErrors: Record<number, Record<string, string>> = {};
+  exchanges.forEach((e, i) => {
+    const errs: Record<string, string> = {};
+    if (!e.category) errs.category = t('items.selectCategory');
+    if (!(Number(e.weight) > 0)) errs.weight = t('items.invalidWeight');
+    else if (exchangeCalcs[i].netWeightMg <= 0n) errs.less_weight = t('exchange.lessTooHigh');
+    if (!(Number(e.touch) > 0 && Number(e.touch) <= 100)) errs.touch = t('exchange.touchInvalid');
+    if (!(Number(e.rate) > 0)) errs.rate = t('exchange.rateRequired');
+    if (Object.keys(errs).length) exchangeErrors[e.key] = errs;
+  });
+  /** Saves an old item once its calculation is complete; otherwise shows what is missing. */
+  const saveExchange = (key: number) =>
+    updateExchange(key, exchangeErrors[key] ? { tried: true } : { saved: true, tried: false });
+  const exchangeError = exchanges.some((e) => !e.saved)
+    ? t('exchange.saveFirst')
+    : totals.grandTotal < 0n
+      ? t('exchange.exceedsBill')
+      : null;
+  const sellerGstinValue = sellerGstinOn ? sellerGstin.trim().toUpperCase() : '';
+  const customerGstinValue = customerGstinOn ? customerGstin.trim().toUpperCase() : '';
+  const sellerGstinError = sellerGstinOn && !GSTIN_RE.test(sellerGstinValue) ? t('totals.gstinInvalid') : null;
+  const customerGstinError = customerGstinOn && !GSTIN_RE.test(customerGstinValue) ? t('totals.gstinInvalid') : null;
+  const gstError = sellerGstinError ?? customerGstinError;
+  // A GSTIN starts with the state code; Tamil Nadu is 33. Warn (don't block) when it doesn't fit the GST chosen.
+  const stateMismatch =
+    !customerGstinError && customerGstinValue
+      ? gstType === 'cgst_sgst' && !customerGstinValue.startsWith('33')
+        ? 'totals.gstinOtherState'
+        : gstType === 'igst' && customerGstinValue.startsWith('33')
+          ? 'totals.gstinTamilNadu'
+          : null
+      : null;
   const formCalc = computeLine(form, rateFor(form.metal));
 
-  const paidPaise = payMode === 'full' ? totals.grandTotal : payMode === 'partial' ? toPaise(payAmount || '0') : 0n;
+  // Amount of each payment split. Every amount can be typed; on a full payment an empty last
+  // amount means "the rest of the bill", so a plain cash bill needs no typing at all.
+  const typedSum = splits.slice(0, -1).reduce((a, s) => a + toPaise(s.amount || '0'), 0n);
+  const remainderPaise = totals.grandTotal > typedSum ? totals.grandTotal - typedSum : 0n;
+  const splitPaise = useMemo(
+    () => splits.map((s, i) => (s.amount ? toPaise(s.amount) : i === splits.length - 1 && payMode === 'full' ? remainderPaise : 0n)),
+    [splits, payMode, remainderPaise],
+  );
+  const splitSum = splitPaise.reduce((a, b) => a + b, 0n);
+  const paidPaise = splitSum;
   const overallError =
-    pctTooHigh(overallDiscount, overallMode) ? t('items.percentTooHigh') : totals.grandTotal < 0n ? t('totals.discountTooHigh') : null;
-  const payError =
-    payMode === 'partial' && (paidPaise <= 0n || paidPaise > totals.grandTotal) ? t('payment.exceeds') : null;
+    pctTooHigh(overallDiscount, overallMode) ? t('items.percentTooHigh') : totals.billTotal < 0n ? t('totals.discountTooHigh') : null;
+  // Per-split problems (by split key). A partial bill may leave its last amount empty (nothing paid yet).
+  const splitErrors: Record<number, string> = {};
+  splits.forEach((s, i) => {
+    const optional = payMode === 'partial' && i === splits.length - 1 && !s.amount;
+    if (!optional && splitPaise[i] <= 0n) splitErrors[s.key] = t('payment.amountRequired');
+  });
+  const shortBy = totals.grandTotal - splitSum;
+  const payError = Object.values(splitErrors)[0]
+    ?? (splitSum > totals.grandTotal
+      ? t('payment.exceeds')
+      : payMode === 'full' && shortBy > 0n
+        ? t('payment.shortBy', { amount: formatMoney(paiseToNumber(shortBy)) })
+        : null);
+
+  /** Fixes the current payment line and opens a new one (e.g. cash first, then GPay). */
+  function addSplit() {
+    const lastIdx = splits.length - 1;
+    if (splitPaise[lastIdx] <= 0n) return;
+    setSplits((list) => {
+      const fixed = list.map((s, i) => (i === lastIdx ? { ...s, amount: String(paiseToNumber(splitPaise[i])) } : s));
+      const used = new Set(list.map((s) => s.method));
+      const method = PAYMENT_METHODS.find((m) => !used.has(m)) ?? 'cash';
+      return [...fixed, { key: keySeq++, method, amount: '', reference: '' }];
+    });
+  }
+  const removeSplit = (key: number) => setSplits((list) => (list.length > 1 ? list.filter((s) => s.key !== key) : list));
 
   /* ---- item editor ---- */
   const setField = <K extends keyof typeof form>(k: K, v: (typeof form)[K]) => {
@@ -372,7 +558,7 @@ export default function BillingFlow({
       id: editing?.id ?? 0,
       invoiceNumber: editing?.invoiceNumber ?? '—',
       invoiceType: type,
-      invoiceDate: editing?.invoiceDate ?? new Date().toISOString(),
+      invoiceDate: billDateIso(billDate, editing?.invoiceDate),
       goldRatePerGram: rate?.goldRatePerGram ?? '0',
       silverRatePerGram: rate?.silverRatePerGram ?? '0',
       totalWeight: String(mgToNumber(totals.totalWeightMg)),
@@ -383,6 +569,23 @@ export default function BillingFlow({
       overallDiscount: String(paiseToNumber(totals.overall)),
       discount: String(paiseToNumber(totals.discount)),
       gstRate: totals.gstRate,
+      gstType,
+      sellerGstin: sellerGstinValue || null,
+      customerGstin: customerGstinValue || null,
+      exchangeAmount: String(paiseToNumber(totals.exchange)),
+      exchangeItems: exchanges.map((e, i) => ({
+        item_name: exchangeName(e) || t('exchange.oldItem'),
+        category: e.category || null,
+        metal: e.metal,
+        product_id: e.product_id,
+        description: e.description.trim() || null,
+        weight: e.weight || '0',
+        less_weight: e.less_weight || '0',
+        net_weight: String(mgToNumber(exchangeCalcs[i].netWeightMg)),
+        touch: e.touch || '0',
+        rate: e.rate || '0',
+        amount: String(paiseToNumber(exchangeCalcs[i].amount)),
+      })).filter((_, i) => exchanges[i].saved),
       gstAmount: String(paiseToNumber(totals.gst)),
       grandTotal: String(paiseToNumber(totals.grandTotal)),
       amountPaid: String(paiseToNumber(paidPaise)),
@@ -409,10 +612,20 @@ export default function BillingFlow({
         discount: String(paiseToNumber(lineCalcs[i].discount)),
         totalAmount: String(paiseToNumber(lineCalcs[i].total)),
       })),
-      payments: [],
+      // The payment lines being entered, so the preview shows e.g. Cash ₹1,000 + GPay ₹520.
+      payments: splits
+        .map((s, i) => ({
+          id: i + 1,
+          amount: String(paiseToNumber(splitPaise[i])),
+          paymentMethod: s.method,
+          paymentDate: new Date().toISOString(),
+          paymentReference: (s.method !== 'cash' && s.reference.trim()) || null,
+          receivedByName: null,
+        }))
+        .filter((p) => Number(p.amount) > 0),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [items, totals, rate, notes, paidPaise, owner, type, editing],
+    [items, totals, rate, notes, billDate, paidPaise, splits, splitPaise, gstType, sellerGstinValue, customerGstinValue, exchanges, exchangeCalcs, owner, type, editing],
   );
 
   async function save() {
@@ -433,20 +646,48 @@ export default function BillingFlow({
           discount: paiseToString(lineCalcs[i].discount),
         })),
         overall_discount: paiseToString(totals.overall),
-        gst_rate: gstOn ? gstRate : '0',
+        gst_rate: gstType !== 'none' ? GST_RATE : '0',
+        gst_type: gstType,
+        seller_gstin: sellerGstinValue || null,
+        customer_gstin: customerGstinValue || null,
         notes: notes || null,
+        invoice_date: billDateIso(billDate, editing?.invoiceDate),
+        exchange_items: exchanges.map((e) => ({
+          item_name: exchangeName(e),
+          category: e.category || null,
+          metal: e.metal,
+          product_id: e.product_id,
+          description: e.description.trim() || null,
+          weight: e.weight,
+          less_weight: e.less_weight || '0',
+          touch: e.touch,
+          rate: e.rate,
+        })).filter((_, i) => exchanges[i].saved),
       };
-      const payment = { amount: paiseToString(paidPaise), method: payMethod, reference: payRef || null };
+      const paymentList = splits
+        .map((s, i) => ({
+          amount: paiseToString(splitPaise[i]),
+          method: s.method,
+          reference: (s.method !== 'cash' && s.reference.trim()) || null,
+        }))
+        .filter((_, i) => splitPaise[i] > 0n);
       const r = editing
-        ? // Editing: the form holds the total paid, which replaces the recorded payments.
-          await api.put<{ data: Invoice }>(`/invoices/${editing.id}`, { ...fields, payment })
+        ? // Editing: the form holds what was paid, which replaces the recorded payments.
+          await api.put<{ data: Invoice }>(`/invoices/${editing.id}`, { ...fields, payments: paymentList })
         : await api.post<{ data: Invoice }>(`/invoices/${type}`, {
             ...fields,
             [type === 'retail' ? 'customer_id' : 'party_id']: owner.id,
             gold_rate_id: rate.id,
-            payment: paidPaise > 0n ? payment : null,
+            payments: paymentList,
           });
       setSaved(r.data);
+      if (sellerGstinValue) {
+        try {
+          localStorage.setItem(SELLER_GSTIN_KEY, sellerGstinValue);
+        } catch {
+          // Storage blocked: the GSTIN is simply typed again next time.
+        }
+      }
       notify(t(editing ? 'retail.invoiceUpdated' : 'retail.invoiceSaved', { number: r.data.invoiceNumber }));
     } catch (err) {
       if (err instanceof ApiError && err.code === 'rate_changed') {
@@ -737,48 +978,330 @@ export default function BillingFlow({
             <TotalsSummary totals={totals} />
             <div className="mt-4 grid gap-4">
               {overallError && <p className="text-sm text-red-600 dark:text-red-400">{overallError}</p>}
-              <div className="rounded-xl border border-line p-3">
-                <label className="flex cursor-pointer items-center gap-3 text-sm font-medium text-ink">
-                  <input
-                    type="checkbox"
-                    checked={gstOn}
-                    onChange={(e) => setGstOn(e.target.checked)}
-                    className="h-4 w-4 accent-gold-600"
-                  />
-                  {t('totals.applyGst')}
-                </label>
-                {gstOn && (
-                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                    <Input
-                      label={t('totals.gstRate')}
-                      type="number"
-                      inputMode="decimal"
-                      min="0.01"
-                      max="28"
-                      step="0.01"
-                      value={gstRate}
-                      onChange={(e) => setGstRate(e.target.value)}
-                      error={gstError}
-                      suffix="%"
-                    />
-                    <div className="tabular flex flex-col justify-end text-sm text-muted">
-                      <span>
-                        {t('totals.cgst')} {Number(gstRate || 0) / 2}%: {formatMoney(paiseToNumber(totals.gst - totals.gst / 2n))}
+              <div className="space-y-2 rounded-xl border border-line p-3">
+                <p className="text-sm font-medium text-ink">{t('totals.gst')}</p>
+                <div role="radiogroup" aria-label={t('totals.gst')} className="grid gap-2">
+                  {(['none', 'cgst_sgst', 'igst'] as GstType[]).map((g) => (
+                    <label
+                      key={g}
+                      className={cx(
+                        'flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 text-sm transition-colors',
+                        gstType === g ? 'border-gold-400 bg-gold-50 dark:bg-gold-900/30' : 'border-line hover:border-gold-300',
+                      )}
+                    >
+                      <input
+                        type="radio"
+                        name="gst-type"
+                        checked={gstType === g}
+                        onChange={() => setGstType(g)}
+                        className="mt-0.5 h-4 w-4 accent-gold-600"
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block font-medium text-ink">{t(`gstTypes.${g}`)}</span>
+                        <span className="block text-xs text-muted">{t(`gstTypes.${g}Hint`)}</span>
                       </span>
-                      <span>
-                        {t('totals.sgst')} {Number(gstRate || 0) / 2}%: {formatMoney(paiseToNumber(totals.gst / 2n))}
-                      </span>
-                    </div>
+                      {gstType === g && g !== 'none' && (
+                        <span className="tabular text-right text-xs text-muted">
+                          {g === 'cgst_sgst' ? (
+                            <>
+                              {t('totals.cgst')} 1.5%: {formatMoney(paiseToNumber(totals.gst - totals.gst / 2n))}
+                              <br />
+                              {t('totals.sgst')} 1.5%: {formatMoney(paiseToNumber(totals.gst / 2n))}
+                            </>
+                          ) : (
+                            <>
+                              {t('totals.igst')} 3%: {formatMoney(paiseToNumber(totals.gst))}
+                            </>
+                          )}
+                        </span>
+                      )}
+                    </label>
+                  ))}
+                </div>
+
+                {/* GST numbers printed on the bill. */}
+                <div className="grid gap-2 pt-1 sm:grid-cols-2">
+                  <div className="rounded-lg border border-line px-3 py-2.5">
+                    <label className="flex cursor-pointer items-center gap-3 text-sm font-medium text-ink">
+                      <input
+                        type="checkbox"
+                        checked={sellerGstinOn}
+                        onChange={(e) => setSellerGstinOn(e.target.checked)}
+                        className="h-4 w-4 accent-gold-600"
+                      />
+                      {t('totals.sellerGstin')}
+                    </label>
+                    {sellerGstinOn && (
+                      <Input
+                        wrapClassName="mt-2"
+                        aria-label={t('totals.sellerGstin')}
+                        placeholder="33ABCDE1234F1Z5"
+                        maxLength={15}
+                        value={sellerGstin}
+                        onChange={(e) => setSellerGstin(e.target.value.toUpperCase())}
+                        error={sellerGstin ? sellerGstinError : null}
+                      />
+                    )}
                   </div>
-                )}
+                  <div className="rounded-lg border border-line px-3 py-2.5">
+                    <label className="flex cursor-pointer items-center gap-3 text-sm font-medium text-ink">
+                      <input
+                        type="checkbox"
+                        checked={customerGstinOn}
+                        onChange={(e) => setCustomerGstinOn(e.target.checked)}
+                        className="h-4 w-4 accent-gold-600"
+                      />
+                      {t('totals.customerGstin')}
+                    </label>
+                    {customerGstinOn && (
+                      <Input
+                        wrapClassName="mt-2"
+                        aria-label={t('totals.customerGstin')}
+                        placeholder="33ABCDE1234F1Z5"
+                        maxLength={15}
+                        value={customerGstin}
+                        onChange={(e) => setCustomerGstin(e.target.value.toUpperCase())}
+                        error={customerGstin ? customerGstinError : null}
+                        hint={stateMismatch ? t(stateMismatch) : undefined}
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Bill date: today by default; change it when the customer asks for another (e.g. a future) date. */}
+              <div className="rounded-xl border border-line p-3">
+                <Input
+                  label={t('invoice.billDate')}
+                  type="date"
+                  value={billDate}
+                  onChange={(e) => setBillDate(e.target.value || toYmd(new Date()))}
+                  hint={billDate !== toYmd(new Date()) ? t('invoice.billDateChanged') : t('invoice.billDateHint')}
+                />
               </div>
             </div>
           </Card>
+
+          {/* Old items the customer hands in; their value is taken off the new bill. */}
+          <Card>
+            <CardHeader title={t('exchange.title')} subtitle={t('exchange.subtitle')} />
+            <div className="space-y-3">
+              {exchanges.map((e, i) => {
+                const calc = exchangeCalcs[i];
+                const errs = exchangeErrors[e.key] ?? {};
+                // Flag a field once something is typed in it, or after Save was pressed.
+                const err = (field: keyof DraftExchange) => (e[field] || e.tried ? (errs[field] ?? null) : null);
+                const list = e.category ? (exchangeStock[e.category] ?? []) : [];
+
+                // Saved: a one-line summary with edit / remove, like the product list.
+                if (e.saved) {
+                  return (
+                    <div key={e.key} className="flex items-center gap-3 rounded-xl border border-line p-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium text-ink">{exchangeName(e)}</p>
+                        <p className="tabular text-xs text-muted">
+                          {t(`metals.${e.metal}`)} · {mgToNumber(calc.netWeightMg).toFixed(3)} g × {Number(e.touch)}% × {formatMoney(Number(e.rate))}
+                        </p>
+                      </div>
+                      <span className="tabular text-sm font-semibold text-ink">− {formatMoney(paiseToNumber(calc.amount))}</span>
+                      <div className="flex gap-0.5">
+                        <button
+                          type="button"
+                          onClick={() => updateExchange(e.key, { saved: false })}
+                          className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-ink"
+                          aria-label={t('common.edit')}
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeExchange(e.key)}
+                          className="rounded-md p-1.5 text-muted hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
+                          aria-label={t('common.remove')}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div key={e.key} className="space-y-3 rounded-xl border border-line p-3">
+                    <div className="flex items-center justify-between">
+                      <p className="text-sm font-semibold text-ink">
+                        {t('exchange.oldItem')} {i + 1}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => removeExchange(e.key)}
+                        className="rounded-lg p-2 text-muted hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-900/30"
+                        aria-label={t('common.remove')}
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <Select
+                        label={t('items.category')}
+                        required
+                        value={e.category}
+                        onChange={(ev) =>
+                          updateExchange(e.key, { category: ev.target.value as Category, product_id: null, item_name: '' })
+                        }
+                        placeholder={t('items.selectCategory')}
+                        options={CATEGORIES.map((c) => ({ value: c, label: t(`categories.${c}`) }))}
+                        error={e.tried ? (errs.category ?? null) : null}
+                        wrapClassName="sm:col-span-2"
+                      />
+                      {/* Picking a product fills in its name, metal and weight (the weight can still be changed). */}
+                      <Select
+                        label={t('items.fromStock')}
+                        value={e.product_id ?? ''}
+                        disabled={!e.category}
+                        placeholder={t('items.manualEntry')}
+                        onChange={(ev) => {
+                          const p = list.find((s) => s.id === Number(ev.target.value));
+                          updateExchange(
+                            e.key,
+                            p
+                              ? {
+                                  product_id: p.id,
+                                  item_name: p.productName,
+                                  metal: p.metal,
+                                  weight: Number(p.weight) > 0 ? String(Number(p.weight)) : e.weight,
+                                }
+                              : { product_id: null, item_name: '' },
+                          );
+                        }}
+                        options={[
+                          ...list.map((p) => ({
+                            value: p.id,
+                            label: `${p.productName} · ${Number(p.weight).toFixed(3)} g · ${t('items.available', { count: p.quantity })}`,
+                          })),
+                          // A product on a saved bill may since have been removed; keep it selectable.
+                          ...(e.product_id && !list.some((p) => p.id === e.product_id) ? [{ value: e.product_id, label: e.item_name }] : []),
+                        ]}
+                        wrapClassName="sm:col-span-2"
+                      />
+                      <Select
+                        label={t('items.metal')}
+                        value={e.metal}
+                        disabled={!!e.product_id}
+                        onChange={(ev) => updateExchange(e.key, { metal: ev.target.value as Metal })}
+                        options={METALS.map((m) => ({ value: m, label: t(`metals.${m}`) }))}
+                        wrapClassName="sm:col-span-2"
+                      />
+                    </div>
+
+                    {/* Weight − less weight = net weight */}
+                    <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-2">
+                      <Input
+                        label={t('exchange.weight')}
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="0.001"
+                        value={e.weight}
+                        onChange={(ev) => updateExchange(e.key, { weight: ev.target.value })}
+                        error={err('weight')}
+                      />
+                      <span className="pb-2.5 text-lg font-semibold text-muted">−</span>
+                      <Input
+                        label={t('exchange.lessWeight')}
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="0.001"
+                        placeholder="0"
+                        value={e.less_weight}
+                        onChange={(ev) => updateExchange(e.key, { less_weight: ev.target.value })}
+                        error={err('less_weight')}
+                      />
+                      <span className="pb-2.5 text-lg font-semibold text-muted">=</span>
+                      <Input
+                        label={t('exchange.netWeight')}
+                        readOnly
+                        tabIndex={-1}
+                        value={calc.netWeightMg > 0n ? mgToNumber(calc.netWeightMg).toFixed(3) : ''}
+                        placeholder="0.000"
+                      />
+                    </div>
+
+                    {/* Net weight × touch % × rate ÷ 100 = value */}
+                    <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto_minmax(0,1fr)] items-end gap-2">
+                      <Input
+                        label={t('exchange.touch')}
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        placeholder="92.5"
+                        suffix="%"
+                        value={e.touch}
+                        onChange={(ev) => updateExchange(e.key, { touch: ev.target.value })}
+                        error={err('touch')}
+                      />
+                      <span className="pb-2.5 text-lg font-semibold text-muted">×</span>
+                      <Input
+                        label={t('exchange.rate')}
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="0.01"
+                        value={e.rate}
+                        onChange={(ev) => updateExchange(e.key, { rate: ev.target.value })}
+                        error={err('rate')}
+                      />
+                      <span className="pb-2.5 text-lg font-semibold text-muted">=</span>
+                      <Input
+                        label={t('exchange.value')}
+                        readOnly
+                        tabIndex={-1}
+                        value={calc.amount > 0n ? paiseToNumber(calc.amount).toFixed(2) : ''}
+                        placeholder="0.00"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs text-muted">{t('exchange.formula')}</p>
+                      <Button icon={Check} onClick={() => saveExchange(e.key)}>
+                        {t('common.save')}
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              <Button variant="outline" icon={Plus} onClick={addExchange}>
+                {t('exchange.add')}
+              </Button>
+
+              {totals.exchange > 0n && (
+                <div className="tabular space-y-1 rounded-lg bg-surface-2/70 px-3 py-2 text-sm">
+                  <div className="flex justify-between">
+                    <span className="text-muted">{t('exchange.newItems')}</span>
+                    <span className="text-ink">{formatMoney(paiseToNumber(totals.billTotal))}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-muted">{t('exchange.oldItems')}</span>
+                    <span className="text-ink">− {formatMoney(paiseToNumber(totals.exchange))}</span>
+                  </div>
+                  <div className="flex justify-between border-t border-line pt-1 font-semibold">
+                    <span className="text-ink">{t('exchange.finalAmount')}</span>
+                    <span className="text-gold-700 dark:text-gold-300">{formatMoney(paiseToNumber(totals.grandTotal))}</span>
+                  </div>
+                </div>
+              )}
+              {exchangeError && <p className="text-sm text-rose-600">{exchangeError}</p>}
+            </div>
+          </Card>
+
           <Card>
             <CardHeader title={t('payment.title')} />
             <div className="grid gap-3">
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" role="radiogroup" aria-label={t('payment.status')}>
-                {(['full', 'partial', 'unpaid'] as PayMode[]).map((m) => (
+              <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t('payment.status')}>
+                {(['full', 'partial'] as PayMode[]).map((m) => (
                   <button
                     key={m}
                     type="button"
@@ -790,47 +1313,92 @@ export default function BillingFlow({
                       payMode === m ? 'border-gold-400 bg-gold-50 text-gold-900 dark:bg-gold-900/30 dark:text-gold-100' : 'border-line text-muted hover:text-ink',
                     )}
                   >
-                    {t(m === 'full' ? 'payment.payFull' : m === 'partial' ? 'payment.payPartial' : 'payment.payLater')}
+                    {t(m === 'full' ? 'payment.payFull' : 'payment.payPartial')}
                   </button>
                 ))}
               </div>
-              {payMode === 'partial' && (
-                <Input
-                  label={t('payment.amount')}
-                  type="number"
-                  inputMode="decimal"
-                  min="0"
-                  step="0.01"
-                  value={payAmount}
-                  onChange={(e) => setPayAmount(e.target.value)}
-                  error={payAmount ? payError : null}
-                />
-              )}
-              {payMode !== 'unpaid' && (
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <Select
-                    label={t('payment.method')}
-                    value={payMethod}
-                    onChange={(e) => setPayMethod(e.target.value as PaymentMethod)}
-                    options={PAYMENT_METHODS.map((m) => ({ value: m, label: t(`paymentMethods.${m}`) }))}
-                  />
-                  <Input label={t('payment.reference')} value={payRef} onChange={(e) => setPayRef(e.target.value)} maxLength={120} />
+              <div className="space-y-2">
+                {splits.map((s, i) => {
+                  const isLast = i === splits.length - 1;
+                  // On a full payment the empty last amount shows the remaining balance as a hint.
+                  const placeholder = isLast && payMode === 'full' ? String(paiseToNumber(remainderPaise)) : '0';
+                  return (
+                    <div key={s.key} className="rounded-lg border border-line p-3">
+                      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
+                        <Select
+                          label={t('payment.method')}
+                          value={s.method}
+                          onChange={(e) => {
+                            const method = e.target.value as PaymentMethod;
+                            updateSplit(s.key, method === 'cash' ? { method, reference: '' } : { method });
+                          }}
+                          options={PAYMENT_METHODS.map((m) => ({ value: m, label: t(`paymentMethods.${m}`) }))}
+                        />
+                        <Input
+                          label={t('payment.amount')}
+                          type="number"
+                          inputMode="decimal"
+                          min="0"
+                          step="0.01"
+                          placeholder={placeholder}
+                          value={s.amount}
+                          onChange={(e) => updateSplit(s.key, { amount: e.target.value })}
+                        />
+                        <div className="flex gap-1">
+                          {isLast && (
+                            <Button
+                              icon={Plus}
+                              onClick={addSplit}
+                              disabled={splitPaise[i] <= 0n || splitSum >= totals.grandTotal || splits.length >= PAYMENT_METHODS.length}
+                            >
+                              {t('common.add')}
+                            </Button>
+                          )}
+                          {splits.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => removeSplit(s.key)}
+                              className="rounded-lg p-2.5 text-muted hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-900/30"
+                              aria-label={t('common.remove')}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {/* Reference (UPI / card / cheque no.) is only asked for when it applies. */}
+                      {s.method !== 'cash' && (
+                        <Input
+                          wrapClassName="mt-2"
+                          label={t('payment.reference')}
+                          value={s.reference}
+                          onChange={(e) => updateSplit(s.key, { reference: e.target.value })}
+                          maxLength={120}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                <div className="tabular flex flex-wrap justify-between gap-2 rounded-lg bg-surface-2/70 px-3 py-2 text-sm">
+                  <span className="text-muted">
+                    {t('payment.received')}: <span className="font-semibold text-ink">{formatMoney(paiseToNumber(splitSum))}</span>
+                  </span>
+                  {/* Balance due is shown on wholesale bills (and while a full payment is still short). */}
+                  {shortBy > 0n && (type === 'wholesale' || payMode === 'full') && (
+                    <span className="text-muted">
+                      {t('payment.balance')}: <span className="font-semibold text-ink">{formatMoney(paiseToNumber(shortBy))}</span>
+                    </span>
+                  )}
                 </div>
-              )}
-              {/* Balance due is shown on wholesale bills only. */}
-              {type === 'wholesale' && (
-                <div className="tabular flex justify-between rounded-lg bg-surface-2/70 px-3 py-2 text-sm">
-                  <span className="text-muted">{t('payment.balance')}</span>
-                  <span className="font-semibold text-ink">{formatMoney(paiseToNumber(totals.grandTotal - (paidPaise > totals.grandTotal ? totals.grandTotal : paidPaise)))}</span>
-                </div>
-              )}
+                {payError && <p className="text-sm text-rose-600">{payError}</p>}
+              </div>
               <Textarea label={t('common.notes')} value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={1000} />
             </div>
             <div className="mt-4 flex justify-end gap-2">
               <Button variant="outline" icon={ArrowLeft} onClick={() => setStep(1)}>
                 {t('common.back')}
               </Button>
-              <Button onClick={() => setStep(3)} disabled={!!overallError || !!payError || !!gstError}>
+              <Button onClick={() => setStep(3)} disabled={!!overallError || !!payError || !!gstError || !!exchangeError}>
                 {t('common.next')} <ArrowRight className="h-4 w-4" />
               </Button>
             </div>
@@ -848,7 +1416,7 @@ export default function BillingFlow({
             <Button variant="outline" icon={ArrowLeft} onClick={() => setStep(2)}>
               {t('common.back')}
             </Button>
-            <Button icon={Save} onClick={save} loading={saving} disabled={!rate || !!overallError || !!payError || !!gstError || items.length === 0}>
+            <Button icon={Save} onClick={save} loading={saving} disabled={!rate || !!overallError || !!payError || !!gstError || !!exchangeError || items.length === 0}>
               {saving ? t('retail.savingInvoice') : editing ? t('retail.saveChanges') : t('retail.saveInvoice')}
             </Button>
             <Button variant="ghost" icon={Printer} disabled title={t('retail.saveInvoice')}>
@@ -898,6 +1466,12 @@ export function TotalsSummary({ totals }: { totals: BillTotals }) {
         <>
           {row(t('totals.taxable'), formatMoney(paiseToNumber(totals.taxable)))}
           {row(`${t('totals.gst')} (${Number(totals.gstRate)}%)`, `+ ${formatMoney(paiseToNumber(totals.gst))}`)}
+        </>
+      )}
+      {totals.exchange > 0n && (
+        <>
+          {row(t('exchange.newItems'), formatMoney(paiseToNumber(totals.billTotal)))}
+          {row(t('exchange.oldItems'), `− ${formatMoney(paiseToNumber(totals.exchange))}`)}
         </>
       )}
       <div className="flex items-baseline justify-between pt-3">

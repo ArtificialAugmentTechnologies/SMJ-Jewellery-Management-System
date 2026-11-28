@@ -4,7 +4,7 @@
  */
 import { jsPDF } from 'jspdf';
 import { autoTable } from 'jspdf-autotable';
-import type { Invoice } from './types';
+import { gstTypeOf, type Invoice } from './types';
 import { SIGNATURE_BOX, SIGNATURE_STROKES, strokeSegments } from './signature';
 import { formatAmount, formatPercent, formatDate, formatDateTime, num } from './format';
 import { STORE } from './store';
@@ -46,7 +46,8 @@ function drawLogo(doc: jsPDF, x: number, y: number, r: number) {
   doc.text('SMJ', x, y + r * 0.22, { align: 'center' });
 }
 
-function header(doc: jsPDF, title: string, subtitle?: string) {
+/** `gstin`: the shop GSTIN for this document (an invoice prints the one chosen on that bill). */
+function header(doc: jsPDF, title: string, subtitle?: string, gstin: string | null = STORE.gstin) {
   const w = doc.internal.pageSize.getWidth();
   drawLogo(doc, 22, 20, 8);
   doc.setTextColor(...DARK);
@@ -56,7 +57,7 @@ function header(doc: jsPDF, title: string, subtitle?: string) {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(110, 100, 80);
-  const contact = [STORE.address, STORE.phone && `Ph: ${STORE.phone}`, STORE.email, STORE.gstin && `GSTIN: ${STORE.gstin}`]
+  const contact = [STORE.address, STORE.phone && `Ph: ${STORE.phone}`, STORE.email, gstin && `GSTIN: ${gstin}`]
     .filter(Boolean)
     .join('  |  ');
   if (contact) doc.text(doc.splitTextToSize(contact, w - 110), 34, 23);
@@ -85,7 +86,7 @@ function pdfPct(label: string, part: unknown, whole: unknown) {
 export function buildInvoicePdf(inv: Invoice) {
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   const w = doc.internal.pageSize.getWidth();
-  header(doc, inv.invoiceType === 'retail' ? 'INVOICE' : 'WHOLESALE INVOICE');
+  header(doc, inv.invoiceType === 'retail' ? 'INVOICE' : 'WHOLESALE INVOICE', undefined, inv.sellerGstin ?? null);
 
   const owner = inv.customer ?? inv.party;
   doc.setTextColor(...DARK);
@@ -104,8 +105,8 @@ export function buildInvoicePdf(inv: Invoice) {
   const detailLines = [
     `Invoice No: ${inv.invoiceNumber}`,
     `Date: ${formatDateTime(inv.invoiceDate)}`,
+    ...(inv.customerGstin ? [`Customer GSTIN: ${inv.customerGstin}`] : []),
     `Payment Status: ${inv.paymentStatus.toUpperCase()}`,
-    `Gold Rate: Rs. ${formatAmount(inv.goldRatePerGram)}/g   Silver: Rs. ${formatAmount(inv.silverRatePerGram)}/g`,
   ];
   doc.text(detailLines, w / 2 + 10, 44);
 
@@ -141,7 +142,45 @@ export function buildInvoicePdf(inv: Invoice) {
     margin: { left: 14, right: 14 },
   });
 
-  let y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 6;
+  const lastY = () => (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY;
+
+  // Old items taken in exchange.
+  if (inv.exchangeItems?.length) {
+    doc.setFontSize(9);
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(...DARK);
+    doc.text('OLD ITEMS IN EXCHANGE', 14, lastY() + 7);
+    doc.setFont('helvetica', 'normal');
+    autoTable(doc, {
+      startY: lastY() + 9,
+      head: [['#', 'Old Item', 'Weight (g)', 'Less (g)', 'Net (g)', 'Touch %', 'Rate/g', 'Value']],
+      body: inv.exchangeItems.map((e, i) => [
+        i + 1,
+        e.item_name + (e.description ? `\n${e.description}` : ''),
+        num(e.weight).toFixed(3),
+        num(e.less_weight).toFixed(3),
+        num(e.net_weight).toFixed(3),
+        `${num(e.touch)}%`,
+        formatAmount(e.rate),
+        formatAmount(e.amount),
+      ]),
+      theme: 'grid',
+      styles: { fontSize: 8, cellPadding: 1.8, textColor: DARK, lineColor: [233, 224, 203] },
+      headStyles: { fillColor: [245, 240, 228], textColor: DARK, fontStyle: 'bold' },
+      columnStyles: {
+        0: { cellWidth: 7 },
+        2: { halign: 'right' },
+        3: { halign: 'right' },
+        4: { halign: 'right' },
+        5: { halign: 'right' },
+        6: { halign: 'right' },
+        7: { halign: 'right', fontStyle: 'bold' },
+      },
+      margin: { left: 14, right: 14 },
+    });
+  }
+
+  let y = lastY() + 6;
   const totalsTop = y;
   const rows: [string, string][] = [
     ['Total Weight', `${num(inv.totalWeight).toFixed(3)} g`],
@@ -159,8 +198,16 @@ export function buildInvoicePdf(inv: Invoice) {
     const c = Math.round(num(inv.gstAmount) * 100);
     const cg = (c - Math.floor(c / 2)) / 100;
     rows.push(['Taxable Value', rs(num(inv.subtotal) - num(inv.discount))]);
-    rows.push([`CGST @ ${half}%`, rs(cg)]);
-    rows.push([`SGST @ ${half}%`, rs(num(inv.gstAmount) - cg)]);
+    if (gstTypeOf(inv) === 'igst') {
+      rows.push([`IGST @ ${num(inv.gstRate)}%`, rs(inv.gstAmount)]);
+    } else {
+      rows.push([`CGST @ ${half}%`, rs(cg)]);
+      rows.push([`SGST @ ${half}%`, rs(num(inv.gstAmount) - cg)]);
+    }
+  }
+  if (num(inv.exchangeAmount) > 0) {
+    rows.push(['New Items Total', rs(num(inv.grandTotal) + num(inv.exchangeAmount))]);
+    rows.push(['Less: Old Items', `- ${rs(inv.exchangeAmount)}`]);
   }
   doc.setFontSize(9);
   for (const [k, v] of rows) {

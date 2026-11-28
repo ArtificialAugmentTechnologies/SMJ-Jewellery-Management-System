@@ -179,7 +179,8 @@ export function CustomerDetailPage() {
             <Button variant="outline" icon={Pencil} onClick={() => setEditing(true)}>
               {t('common.edit')}
             </Button>
-            <Button icon={ShoppingBag} onClick={() => navigate('/retail')}>
+            {/* Existing customer: go straight to billing, no mobile lookup. */}
+            <Button icon={ShoppingBag} onClick={() => navigate('/retail', { state: { customer: c } })}>
               {t('dashboard.newRetailBill')}
             </Button>
           </>

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Mail, Phone, Search, UserCheck, UserPlus } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useToast } from '../context/AppProviders';
@@ -15,9 +15,21 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function RetailPage() {
   const { t } = useI18n();
-  const [customer, setCustomer] = useState<CustomerDetail | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
+  const location = useLocation();
+  // A customer passed from their detail page ("New Retail Bill") skips the mobile lookup.
+  const passed = (location.state as { customer?: CustomerDetail } | null)?.customer ?? null;
+  const [customer, setCustomer] = useState<CustomerDetail | null>(passed);
+  const [confirmed, setConfirmed] = useState(!!passed);
   const [billKey, setBillKey] = useState(0);
+  const [locKey, setLocKey] = useState(location.key);
+
+  // Arriving again (e.g. from the sidebar or another customer's page) starts a fresh bill.
+  if (location.key !== locKey) {
+    setLocKey(location.key);
+    setCustomer(passed);
+    setConfirmed(!!passed);
+    setBillKey((k) => k + 1);
+  }
 
   const reset = () => {
     setCustomer(null);
