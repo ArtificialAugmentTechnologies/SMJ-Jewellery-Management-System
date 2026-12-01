@@ -32,6 +32,7 @@ import {
   GST_RATE,
   GSTIN_RE,
   gstTypeOf,
+  byWeight,
   type GstType,
   type Product,
 } from '../../lib/types';
@@ -94,6 +95,8 @@ interface DraftItem {
   discount: string;
   discount_mode: DiscountMode;
   available?: number;
+  /** Grams in stock, for a product sold by weight. */
+  availableGrams?: number;
 }
 
 /** Line amounts in paise. A percentage discount applies to the item subtotal (gold + making). */
@@ -188,6 +191,8 @@ interface PaySplit {
   method: PaymentMethod;
   amount: string;
   reference: string;
+  /** Typed by staff. Until then the last line on a full payment holds the rest of the bill. */
+  edited: boolean;
 }
 
 const emptyItem = (category: Category | '' = ''): Omit<DraftItem, 'key' | 'category'> & { category: Category | '' } => ({
@@ -254,6 +259,8 @@ function payModeOf(inv: Invoice): PayMode {
 export interface BillingOwner {
   id: number;
   name: string;
+  nameTa?: string | null;
+  nameHi?: string | null;
   mobileNumber: string;
   email: string | null;
   address?: string | null;
@@ -325,9 +332,10 @@ export default function BillingFlow({
           key: keySeq++,
           method: p.paymentMethod,
           amount: payModeOf(editInvoice) === 'full' && i === all.length - 1 ? '' : String(Number(p.amount)),
+          edited: !(payModeOf(editInvoice) === 'full' && i === all.length - 1),
           reference: p.paymentReference ?? '',
         }))
-      : [{ key: keySeq++, method: 'cash', amount: '', reference: '' }],
+      : [{ key: keySeq++, method: 'cash', amount: '', reference: '', edited: false }],
   );
   const updateSplit = (key: number, patch: Partial<PaySplit>) =>
     setSplits((list) => list.map((s) => (s.key === key ? { ...s, ...patch } : s)));
@@ -443,7 +451,10 @@ export default function BillingFlow({
   const typedSum = splits.slice(0, -1).reduce((a, s) => a + toPaise(s.amount || '0'), 0n);
   const remainderPaise = totals.grandTotal > typedSum ? totals.grandTotal - typedSum : 0n;
   const splitPaise = useMemo(
-    () => splits.map((s, i) => (s.amount ? toPaise(s.amount) : i === splits.length - 1 && payMode === 'full' ? remainderPaise : 0n)),
+    () =>
+      splits.map((s, i) =>
+        !s.edited && i === splits.length - 1 && payMode === 'full' ? remainderPaise : toPaise(s.amount || '0'),
+      ),
     [splits, payMode, remainderPaise],
   );
   const splitSum = splitPaise.reduce((a, b) => a + b, 0n);
@@ -454,6 +465,7 @@ export default function BillingFlow({
   const splitErrors: Record<number, string> = {};
   splits.forEach((s, i) => {
     const optional = payMode === 'partial' && i === splits.length - 1 && !s.amount;
+    if (payMode === 'full' && i === splits.length - 1 && !s.edited && splitPaise[i] <= 0n) return; // nothing left: no error on the auto line
     if (!optional && splitPaise[i] <= 0n) splitErrors[s.key] = t('payment.amountRequired');
   });
   const shortBy = totals.grandTotal - splitSum;
@@ -469,10 +481,10 @@ export default function BillingFlow({
     const lastIdx = splits.length - 1;
     if (splitPaise[lastIdx] <= 0n) return;
     setSplits((list) => {
-      const fixed = list.map((s, i) => (i === lastIdx ? { ...s, amount: String(paiseToNumber(splitPaise[i])) } : s));
+      const fixed = list.map((s, i) => (i === lastIdx ? { ...s, amount: String(paiseToNumber(splitPaise[i])), edited: true } : s));
       const used = new Set(list.map((s) => s.method));
       const method = PAYMENT_METHODS.find((m) => !used.has(m)) ?? 'cash';
-      return [...fixed, { key: keySeq++, method, amount: '', reference: '' }];
+      return [...fixed, { key: keySeq++, method, amount: '', reference: '', edited: false }];
     });
   }
   const removeSplit = (key: number) => setSplits((list) => (list.length > 1 ? list.filter((s) => s.key !== key) : list));
@@ -490,19 +502,23 @@ export default function BillingFlow({
 
   function pickStock(productId: string) {
     if (!productId) {
-      setForm((f) => ({ ...f, product_id: null, product_name: '', description: '', available: undefined }));
+      setForm((f) => ({ ...f, product_id: null, product_name: '', description: '', available: undefined, availableGrams: undefined }));
       return;
     }
     const p = stock.find((s) => s.id === Number(productId));
     if (!p) return;
+    // Sold by weight: type the grams the customer takes (quantity stays 1); stock goes down by those grams.
+    const grams = byWeight(p);
     setForm((f) => ({
       ...f,
       product_id: p.id,
       product_name: p.productName,
       metal: p.metal,
-      weight: Number(p.weight) > 0 ? String(Number(p.weight)) : f.weight,
+      weight: grams ? '' : Number(p.weight) > 0 ? String(Number(p.weight)) : f.weight,
+      quantity: grams ? '1' : f.quantity,
       description: p.description || '',
-      available: p.quantity,
+      available: grams ? undefined : p.quantity,
+      availableGrams: grams ? Number(p.stockWeight) : undefined,
     }));
   }
 
@@ -518,6 +534,14 @@ export default function BillingFlow({
         .filter((i) => i.product_id === form.product_id && i.key !== editingKey)
         .reduce((a, i) => a + Number(i.quantity), 0);
       if (Number(form.quantity) + otherQty > form.available) e.quantity = t('items.notEnoughStock', { count: form.available - otherQty });
+    }
+    if (form.product_id && form.availableGrams !== undefined && !e.weight) {
+      // Grams already on other lines of this bill for the same product count too.
+      const otherGrams = items
+        .filter((i) => i.product_id === form.product_id && i.key !== editingKey)
+        .reduce((a, i) => a + Number(i.weight) * Number(i.quantity), 0);
+      const left = Math.max(0, form.availableGrams - otherGrams);
+      if (Number(form.weight) * Number(form.quantity) > left + 1e-9) e.weight = t('items.notEnoughGrams', { grams: left.toFixed(3) });
     }
     setFormErrors(e);
     return Object.keys(e).length === 0;
@@ -592,7 +616,10 @@ export default function BillingFlow({
       paymentStatus: paidPaise >= totals.grandTotal ? 'paid' : paidPaise > 0n ? 'partial' : 'unpaid',
       notes: notes || null,
       createdByName: null,
-      customer: type === 'retail' ? { id: owner.id, name: owner.name, mobileNumber: owner.mobileNumber, email: owner.email } : null,
+      customer:
+        type === 'retail'
+          ? { id: owner.id, name: owner.name, nameTa: owner.nameTa, nameHi: owner.nameHi, mobileNumber: owner.mobileNumber, email: owner.email }
+          : null,
       party:
         type === 'wholesale'
           ? { id: owner.id, name: owner.name, mobileNumber: owner.mobileNumber, email: owner.email, address: owner.address ?? null, partyType: owner.partyType ?? 'party' }
@@ -758,7 +785,11 @@ export default function BillingFlow({
               {t('retail.viewPrevious')}
             </Button>
           </Link>
-          <Button variant="ghost" icon={Plus} onClick={onNewBill} className="ml-auto">
+          {/* Back to the first step (choose the customer / party). */}
+          <Button variant="outline" icon={ArrowLeft} onClick={onNewBill} className="ml-auto">
+            {t(type === 'retail' ? 'retail.backToRetail' : 'retail.backToWholesale')}
+          </Button>
+          <Button variant="ghost" icon={Plus} onClick={onNewBill}>
             {t('retail.newBill')}
           </Button>
         </div>
@@ -819,7 +850,9 @@ export default function BillingFlow({
                 options={[
                   ...stock.map((p) => ({
                     value: p.id,
-                    label: `${p.productName} · ${Number(p.weight).toFixed(3)} g · ${t('items.available', { count: p.quantity })}`,
+                    label: byWeight(p)
+                      ? `${p.productName} · ${t('items.gramsAvailable', { grams: Number(p.stockWeight).toFixed(3) })}`
+                      : `${p.productName} · ${Number(p.weight).toFixed(3)} g · ${t('items.available', { count: p.quantity })}`,
                   })),
                   // A product already on a saved bill may now be out of stock; keep it selectable.
                   ...(form.product_id && !stock.some((p) => p.id === form.product_id)
@@ -846,6 +879,7 @@ export default function BillingFlow({
                 value={form.weight}
                 onChange={(e) => setField('weight', e.target.value)}
                 error={formErrors.weight}
+                hint={form.availableGrams !== undefined ? t('items.gramsAvailable', { grams: form.availableGrams.toFixed(3) }) : undefined}
               />
               <Input
                 label={t('items.quantity')}
@@ -855,6 +889,8 @@ export default function BillingFlow({
                 min="1"
                 step="1"
                 value={form.quantity}
+                // Sold by weight: one line = the grams typed above.
+                disabled={form.availableGrams !== undefined}
                 onChange={(e) => setField('quantity', e.target.value)}
                 error={formErrors.quantity}
                 hint={form.available !== undefined ? t('items.available', { count: form.available }) : undefined}
@@ -1177,7 +1213,9 @@ export default function BillingFlow({
                         options={[
                           ...list.map((p) => ({
                             value: p.id,
-                            label: `${p.productName} · ${Number(p.weight).toFixed(3)} g · ${t('items.available', { count: p.quantity })}`,
+                            label: byWeight(p)
+                              ? `${p.productName} · ${t('products.soldBy_gram')}`
+                              : `${p.productName} · ${Number(p.weight).toFixed(3)} g · ${t('items.available', { count: p.quantity })}`,
                           })),
                           // A product on a saved bill may since have been removed; keep it selectable.
                           ...(e.product_id && !list.some((p) => p.id === e.product_id) ? [{ value: e.product_id, label: e.item_name }] : []),
@@ -1320,8 +1358,8 @@ export default function BillingFlow({
               <div className="space-y-2">
                 {splits.map((s, i) => {
                   const isLast = i === splits.length - 1;
-                  // On a full payment the empty last amount shows the remaining balance as a hint.
-                  const placeholder = isLast && payMode === 'full' ? String(paiseToNumber(remainderPaise)) : '0';
+                  // On a full payment the last line is filled with the amount still due until staff change it.
+                  const autoFilled = isLast && payMode === 'full' && !s.edited;
                   return (
                     <div key={s.key} className="rounded-lg border border-line p-3">
                       <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2">
@@ -1340,9 +1378,9 @@ export default function BillingFlow({
                           inputMode="decimal"
                           min="0"
                           step="0.01"
-                          placeholder={placeholder}
-                          value={s.amount}
-                          onChange={(e) => updateSplit(s.key, { amount: e.target.value })}
+                          placeholder="0"
+                          value={autoFilled ? String(paiseToNumber(remainderPaise)) : s.amount}
+                          onChange={(e) => updateSplit(s.key, { amount: e.target.value, edited: true })}
                         />
                         <div className="flex gap-1">
                           {isLast && (

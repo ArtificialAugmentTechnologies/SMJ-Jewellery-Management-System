@@ -1,7 +1,8 @@
 import { useI18n } from '../../i18n';
 import { SIGNATURE_BOX, SIGNATURE_STROKES, strokePath } from '../../lib/signature';
 import { formatDateTime, formatMoney, formatPercent, formatWeight, num } from '../../lib/format';
-import { STORE } from '../../lib/store';
+import { localName } from '../../lib/transliterate';
+import { useStoreDetails } from '../../lib/store';
 import { gstTypeOf, type Invoice } from '../../lib/types';
 import { PaymentBadge } from '../badges';
 import { Logo } from '../layout/AppLayout';
@@ -11,6 +12,7 @@ import { cx } from '../ui';
 export default function InvoiceView({ invoice, draft = false }: { invoice: Invoice; draft?: boolean }) {
   const balance = num(invoice.grandTotal) - num(invoice.amountPaid);
   const { t, lang } = useI18n();
+  const STORE = useStoreDetails();
   const owner = invoice.customer ?? invoice.party;
 
   return (
@@ -42,7 +44,7 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
       <section className="grid gap-4 py-4 text-sm sm:grid-cols-2">
         <div>
           <p className="text-xs font-semibold uppercase tracking-wide text-muted">{t('invoice.billedTo')}</p>
-          <p className="mt-1 font-semibold text-ink">{owner?.name}</p>
+          <p className="mt-1 font-semibold text-ink">{localName(lang, owner?.name, invoice.customer?.nameTa, invoice.customer?.nameHi)}</p>
           <p className="text-muted">{t('common.mobile')}: {owner?.mobileNumber}</p>
           {owner?.email && <p className="text-muted">{owner.email}</p>}
           {invoice.party?.address && <p className="text-muted">{invoice.party.address}</p>}

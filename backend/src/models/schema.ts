@@ -12,6 +12,7 @@ import {
   numeric,
   timestamp,
   jsonb,
+  smallint,
 } from 'drizzle-orm/pg-core';
 
 /** One old item taken in exchange, as stored on the invoice. */
@@ -46,6 +47,9 @@ export const users = pgTable('users', {
 export const customers = pgTable('customers', {
   id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
   name: varchar('name', { length: 120 }).notNull(),
+  /** Corrected Tamil / Hindi spelling; empty = the app converts `name` automatically. */
+  nameTa: varchar('name_ta', { length: 120 }),
+  nameHi: varchar('name_hi', { length: 120 }),
   email: varchar('email', { length: 255 }),
   mobileNumber: varchar('mobile_number', { length: 10 }).notNull().unique(),
   createdAt: ts('created_at').notNull().defaultNow(),
@@ -70,6 +74,9 @@ export const products = pgTable('products', {
   weight: numeric('weight', { precision: 10, scale: 3 }).notNull().default('0'),
   quantity: integer('quantity').notNull().default(0),
   purchasePrice: numeric('purchase_price', { precision: 12, scale: 2 }).notNull().default('0'),
+  /** 'piece' = stock counted in pieces (quantity); 'gram' = sold by weight, stock in grams (stockWeight). */
+  stockUnit: varchar('stock_unit', { length: 10 }).notNull().default('piece'),
+  stockWeight: numeric('stock_weight', { precision: 12, scale: 3 }).notNull().default('0'),
   createdAt: ts('created_at').notNull().defaultNow(),
   updatedAt: ts('updated_at').notNull().defaultNow(),
 });
@@ -196,8 +203,21 @@ export const payments = pgTable('payments', {
   createdAt: ts('created_at').notNull().defaultNow(),
 });
 
+/** Shop details printed on bills (single row, id = 1). */
+export const storeSettings = pgTable('store_settings', {
+  id: smallint('id').primaryKey().default(1),
+  name: varchar('name', { length: 120 }).notNull(),
+  address: varchar('address', { length: 300 }),
+  phone: varchar('phone', { length: 20 }),
+  email: varchar('email', { length: 255 }),
+  gstin: varchar('gstin', { length: 15 }),
+  updatedBy: integer('updated_by').references(() => users.id),
+  updatedAt: ts('updated_at').notNull().defaultNow(),
+});
+
 export const CATEGORIES = ['Tumbler', 'Chain', 'Anklet', 'Ring'] as const;
 export const METALS = ['gold', 'silver'] as const;
 export const PARTY_TYPES = ['party', 'shopkeeper', 'line_member'] as const;
 export const USER_ROLES = ['admin', 'staff', 'party', 'shopkeeper', 'line_member'] as const;
+export const STOCK_UNITS = ['piece', 'gram'] as const;
 export const PAYMENT_METHODS = ['cash', 'card', 'upi', 'bank_transfer', 'cheque', 'other'] as const;

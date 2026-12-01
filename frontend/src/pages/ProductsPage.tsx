@@ -5,7 +5,7 @@ import { useAuth, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
 import { formatDateTime, formatMoney, num } from '../lib/format';
-import { CATEGORIES, METALS, type Category, type Metal, type Movement, type Product } from '../lib/types';
+import { CATEGORIES, METALS, STOCK_UNITS, byWeight, type Category, type Metal, type Movement, type Product, type StockUnit } from '../lib/types';
 import { Alert, Badge, Button, Card, DataTable, Input, Modal, PageHeader, Select, Spinner, Textarea } from '../components/ui';
 import { MovementBadge } from '../components/badges';
 
@@ -66,19 +66,70 @@ export default function ProductsPage() {
             },
             { key: 'c', header: t('items.category'), render: (r) => t(`categories.${r.category}`) },
             { key: 'm', header: t('items.metal'), render: (r) => <Badge tone={r.metal === 'gold' ? 'gold' : 'slate'}>{t(`metals.${r.metal}`)}</Badge>, hideSm: true },
-            { key: 'w', header: t('items.weightPerPiece'), align: 'right', render: (r) => num(r.weight).toFixed(3) },
+            {
+              key: 'w',
+              header: t('items.weightPerPiece'),
+              align: 'right',
+              render: (r) =>
+                byWeight(r) ? (
+                  // Sold by weight: no fixed piece weight.
+                  <Badge tone="green">{t('products.soldBy_gram')}</Badge>
+                ) : (
+                  <div>
+                    <p>{num(r.weight).toFixed(3)} g</p>
+                    <p className="text-xs text-muted">{t('products.perPiece')}</p>
+                  </div>
+                ),
+            },
             {
               key: 'q',
               header: t('products.inStock'),
               align: 'right',
               render: (r) =>
-                r.quantity === 0 ? (
+                byWeight(r) ? (
+                  // Stock in grams: a 1 g sale takes 1 g off.
+                  num(r.stockWeight) <= 0 ? (
+                    <Badge tone="red">{t('products.outOfStock')}</Badge>
+                  ) : (
+                    <div>
+                      <p className="font-semibold">{num(r.stockWeight).toFixed(3)} g</p>
+                      <p className="text-xs text-muted">{t('products.gramsInStock')}</p>
+                    </div>
+                  )
+                ) : r.quantity === 0 ? (
                   <Badge tone="red">{t('products.outOfStock')}</Badge>
                 ) : (
-                  <span className={r.quantity <= 3 ? 'font-semibold text-amber-600' : 'font-semibold'}>{r.quantity}</span>
+                  <div>
+                    <p className={r.quantity <= 3 ? 'font-semibold text-amber-600' : 'font-semibold'}>
+                      {r.quantity} {t('common.pieces')}
+                    </p>
+                    {/* Total weight of the pieces in stock. */}
+                    <p className="text-xs text-muted">{t('products.totalWeight', { weight: (num(r.weight) * r.quantity).toFixed(3) })}</p>
+                  </div>
                 ),
             },
-            { key: 'p', header: t('products.purchasePrice'), align: 'right', render: (r) => formatMoney(r.purchasePrice), hideSm: true },
+            {
+              key: 'p',
+              header: t('products.purchasePrice'),
+              align: 'right',
+              hideSm: true,
+              render: (r) =>
+                byWeight(r) ? (
+                  <div>
+                    <p>{formatMoney(r.purchasePrice)}</p>
+                    <p className="text-xs text-muted">{t('products.perGram')}</p>
+                  </div>
+                ) : (
+                  <div>
+                    <p>{formatMoney(r.purchasePrice)}</p>
+                    {/* What one piece cost, and the same as a rate per gram. */}
+                    <p className="text-xs text-muted">
+                      {t('products.perPiece')}
+                      {num(r.weight) > 0 && num(r.purchasePrice) > 0 ? ` · ${formatMoney(num(r.purchasePrice) / num(r.weight))}/g` : ''}
+                    </p>
+                  </div>
+                ),
+            },
             ...(isAdmin
               ? [
                   {
@@ -120,7 +171,7 @@ export default function ProductsPage() {
 function ProductFormModal({ product, open, onClose, onSaved }: { product: Product | null; open: boolean; onClose: () => void; onSaved: () => void }) {
   const { t, te } = useI18n();
   const notify = useToast();
-  const blank = { product_name: '', category: 'Ring' as Category, metal: 'silver' as Metal, description: '', weight: '', purchase_price: '0' };
+  const blank = { product_name: '', category: 'Ring' as Category, metal: 'silver' as Metal, description: '', weight: '', purchase_price: '0', stock_unit: 'piece' as StockUnit };
   const [form, setForm] = useState(blank);
   const [saving, setSaving] = useState(false);
   const [openedFor, setOpenedFor] = useState<string | null>(null);
@@ -137,6 +188,7 @@ function ProductFormModal({ product, open, onClose, onSaved }: { product: Produc
               description: product.description ?? '',
               weight: String(num(product.weight)),
               purchase_price: String(num(product.purchasePrice)),
+              stock_unit: product.stockUnit ?? 'piece',
             }
           : blank,
       );
@@ -189,8 +241,26 @@ function ProductFormModal({ product, open, onClose, onSaved }: { product: Produc
           onChange={(e) => setForm({ ...form, metal: e.target.value as Metal })}
           options={METALS.map((m) => ({ value: m, label: t(`metals.${m}`) }))}
         />
-        <Input label={t('items.weightPerPiece')} type="number" min="0" step="0.001" required value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} />
-        <Input label={t('products.purchasePrice')} type="number" min="0" step="0.01" value={form.purchase_price} onChange={(e) => setForm({ ...form, purchase_price: e.target.value })} />
+        {/* Pieces (each piece has its own weight) or by weight (stock kept in grams, sold by the gram). */}
+        <Select
+          label={t('products.soldBy')}
+          value={form.stock_unit}
+          onChange={(e) => setForm({ ...form, stock_unit: e.target.value as StockUnit })}
+          options={STOCK_UNITS.map((u) => ({ value: u, label: t(`products.soldBy_${u}`) }))}
+          hint={t(`products.soldByHint_${form.stock_unit}`)}
+          wrapClassName="sm:col-span-2"
+        />
+        {form.stock_unit === 'piece' && (
+          <Input label={t('items.weightPerPiece')} type="number" min="0" step="0.001" required value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} />
+        )}
+        <Input
+          label={t(form.stock_unit === 'gram' ? 'products.purchasePricePerGram' : 'products.purchasePrice')}
+          type="number"
+          min="0"
+          step="0.01"
+          value={form.purchase_price}
+          onChange={(e) => setForm({ ...form, purchase_price: e.target.value })}
+        />
         <Textarea label={t('items.description')} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} wrapClassName="sm:col-span-2" />
         <div className="sm:col-span-2">
           <Alert icon={Info}>{t('products.stockNote')}</Alert>

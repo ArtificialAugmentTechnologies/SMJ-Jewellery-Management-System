@@ -6,6 +6,7 @@ import { useAuth, useToast } from '../context/AppProviders';
 import { api, ApiError } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
 import { digitsOnly, formatDate, formatInt, formatMoney, num } from '../lib/format';
+import { localName } from '../lib/transliterate';
 import type { DistributionRow, Party, PartyType } from '../lib/types';
 import { Badge, Button, Card, DataTable, Input, Modal, PageHeader, Tabs, Textarea } from '../components/ui';
 import { DistributionBadge } from '../components/badges';
@@ -54,7 +55,7 @@ export default function WholesalePage() {
 }
 
 function PartyList({ type }: { type: PartyType }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
   const [search, setSearch] = useState('');
@@ -94,7 +95,7 @@ function PartyList({ type }: { type: PartyType }) {
             header: t('common.name'),
             render: (r) => (
               <div>
-                <p className="font-medium">{r.name}</p>
+                <p className="font-medium">{localName(lang, r.name)}</p>
                 <p className="text-xs text-muted">{r.mobile_number}</p>
               </div>
             ),

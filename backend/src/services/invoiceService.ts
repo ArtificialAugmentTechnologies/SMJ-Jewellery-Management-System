@@ -231,7 +231,7 @@ async function writeLines(
     });
 
     if (line.item.product_id) {
-      await decrementStock(tx, line.item.product_id, line.item.quantity);
+      await decrementStock(tx, line.item.product_id, line.item.quantity, totalWeight(line.item.weight, line.item.quantity));
       await recordMovement(tx, {
         productId: line.item.product_id,
         movementType: 'sold',
@@ -365,7 +365,7 @@ export async function updateInvoice(tx: Tx, id: number, input: UpdateInvoiceInpu
   const oldItems = await tx.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, id));
   for (const old of oldItems) {
     if (!old.productId) continue;
-    await incrementStock(tx, old.productId, old.quantity);
+    await incrementStock(tx, old.productId, old.quantity, totalWeight(old.weight, old.quantity));
     await recordMovement(tx, {
       productId: old.productId,
       movementType: 'returned',
@@ -466,7 +466,14 @@ export async function getInvoiceDetail(db: DbOrTx, id: number) {
   const [inv] = await db
     .select({
       invoice: invoices,
-      customer: { id: customers.id, name: customers.name, mobileNumber: customers.mobileNumber, email: customers.email },
+      customer: {
+        id: customers.id,
+        name: customers.name,
+        nameTa: customers.nameTa,
+        nameHi: customers.nameHi,
+        mobileNumber: customers.mobileNumber,
+        email: customers.email,
+      },
       party: {
         id: wholesaleParties.id,
         name: wholesaleParties.name,

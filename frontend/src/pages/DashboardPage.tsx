@@ -6,6 +6,7 @@ import { useAuth, useMode } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { formatDateTime, formatInt, formatMoney, formatMonth, formatWeight, num, toDateInput } from '../lib/format';
+import { localName } from '../lib/transliterate';
 import type { GoldRate, InvoiceRow } from '../lib/types';
 import { Button, Card, CardHeader, DataTable, PageHeader, PageLoader, StatCard, cx } from '../components/ui';
 import { PaymentBadge } from '../components/badges';
@@ -146,22 +147,28 @@ export default function DashboardPage() {
             to="/billing?gst=yes"
             action={t('dashboard.viewAll')}
           />
-          <StatCard
-            label={t('dashboard.outstanding')}
-            value={formatMoney(d.outstanding)}
-            icon={Wallet}
-            tone={num(d.outstanding) > 0 ? 'rose' : 'green'}
-            to="/billing?status=outstanding"
-            action={t('dashboard.viewAll')}
-          />
-          <StatCard
-            label={t('nav.billing')}
-            value={formatInt(retail ? d.retail_count : d.wholesale_count)}
-            icon={Receipt}
-            tone="slate"
-            to="/billing"
-            action={t('dashboard.viewAll')}
-          />
+          {/* Outstanding (credit) balances only exist on wholesale bills. */}
+          {!retail && (
+            <StatCard
+              label={t('dashboard.outstanding')}
+              value={formatMoney(d.outstanding)}
+              icon={Wallet}
+              tone={num(d.outstanding) > 0 ? 'rose' : 'green'}
+              to="/billing?status=outstanding"
+              action={t('dashboard.viewAll')}
+            />
+          )}
+          {/* Retail has one card fewer, so this one spans two columns to keep the grid even. */}
+          <div className={retail ? 'sm:col-span-2 [&>*]:h-full' : 'contents'}>
+            <StatCard
+              label={t('nav.billing')}
+              value={formatInt(retail ? d.retail_count : d.wholesale_count)}
+              icon={Receipt}
+              tone="slate"
+              to="/billing"
+              action={t('dashboard.viewAll')}
+            />
+          </div>
         </section>
       )}
 
@@ -183,7 +190,7 @@ export default function DashboardPage() {
           empty={t('common.noData')}
           columns={[
             { key: 'no', header: t('billing.invoiceNumber'), render: (r) => <span className="font-medium">{r.invoice_number}</span> },
-            { key: 'name', header: t('common.name'), render: (r) => r.owner_name },
+            { key: 'name', header: t('common.name'), render: (r) => localName(lang, r.owner_name, r.owner_name_ta, r.owner_name_hi) },
             { key: 'date', header: t('common.date'), render: (r) => formatDateTime(r.invoice_date, lang), hideSm: true },
             { key: 'total', header: t('totals.grandTotal'), align: 'right', render: (r) => <span className="tabular font-medium">{formatMoney(r.grand_total)}</span> },
             { key: 'status', header: t('common.status'), render: (r) => <PaymentBadge status={r.payment_status} /> },

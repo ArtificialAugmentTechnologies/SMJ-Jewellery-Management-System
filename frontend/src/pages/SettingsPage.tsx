@@ -5,7 +5,7 @@ import { useAuth, useTheme, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { digitsOnly, formatDate } from '../lib/format';
-import { STORE } from '../lib/store';
+import { saveStoreDetails, useStoreDetails, type StoreDetails } from '../lib/store';
 import type { Role } from '../lib/types';
 import { Badge, Button, Card, CardHeader, DataTable, InfoRow, Input, Modal, PageHeader, Select, cx } from '../components/ui';
 import { LanguageToggle } from '../components/layout/AppLayout';
@@ -56,17 +56,110 @@ export default function SettingsPage() {
           </div>
         </Card>
         <ChangePassword />
-        <Card>
-          <CardHeader title={t('settings.store')} subtitle={t('settings.storeHint')} icon={Store} />
-          <InfoRow label={t('common.name')} value={STORE.name} />
-          <InfoRow label={t('common.address')} value={STORE.address || '—'} />
-          <InfoRow label={t('common.mobile')} value={STORE.phone || '—'} />
-          <InfoRow label={t('common.email')} value={STORE.email || '—'} />
-          <InfoRow label="GSTIN" value={STORE.gstin || '—'} />
-        </Card>
+        <StoreCard />
         {isAdmin && <UsersCard />}
       </div>
     </div>
+  );
+}
+
+const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Shop details printed on bills; admins can edit them. */
+function StoreCard() {
+  const { t, te } = useI18n();
+  const notify = useToast();
+  const { isAdmin } = useAuth();
+  const store = useStoreDetails();
+  const [editing, setEditing] = useState(false);
+  const [form, setForm] = useState<StoreDetails>(store);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+
+  const open = () => {
+    setForm(store);
+    setErrors({});
+    setEditing(true);
+  };
+  const set = (k: keyof StoreDetails, value: string) => {
+    setForm((f) => ({ ...f, [k]: value }));
+    setErrors((e) => ({ ...e, [k]: '' }));
+  };
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    const errs: Record<string, string> = {};
+    if (!form.name.trim()) errs.name = t('errors.required');
+    if (form.email.trim() && !EMAIL_RE.test(form.email.trim())) errs.email = t('errors.invalid_email');
+    if (form.gstin.trim() && !GSTIN_RE.test(form.gstin.trim().toUpperCase())) errs.gstin = t('totals.gstinInvalid');
+    setErrors(errs);
+    if (Object.values(errs).some(Boolean)) return;
+    setSaving(true);
+    try {
+      await saveStoreDetails(form);
+      notify(t('settings.storeSaved'));
+      setEditing(false);
+    } catch (err) {
+      notify(te(err), 'error');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader
+        title={t('settings.store')}
+        subtitle={t('settings.storeHint')}
+        icon={Store}
+        actions={
+          isAdmin && (
+            <Button variant="outline" size="sm" icon={Pencil} onClick={open}>
+              {t('common.edit')}
+            </Button>
+          )
+        }
+      />
+      <InfoRow label={t('common.name')} value={store.name} />
+      <InfoRow label={t('common.address')} value={store.address || '—'} />
+      <InfoRow label={t('common.mobile')} value={store.phone || '—'} />
+      <InfoRow label={t('common.email')} value={store.email || '—'} />
+      <InfoRow label="GSTIN" value={store.gstin || '—'} />
+
+      <Modal
+        open={editing}
+        onClose={() => setEditing(false)}
+        title={t('settings.editStore')}
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setEditing(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button type="submit" form="store-form" loading={saving}>
+              {t('common.save')}
+            </Button>
+          </>
+        }
+      >
+        <form id="store-form" onSubmit={submit} className="space-y-3">
+          <Input label={t('common.name')} required maxLength={120} value={form.name} onChange={(e) => set('name', e.target.value)} error={errors.name} autoFocus />
+          <Input label={t('common.address')} maxLength={300} value={form.address} onChange={(e) => set('address', e.target.value)} />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <Input label={t('common.mobile')} inputMode="tel" maxLength={20} value={form.phone} onChange={(e) => set('phone', e.target.value)} />
+            <Input label={t('common.email')} type="email" maxLength={255} value={form.email} onChange={(e) => set('email', e.target.value)} error={errors.email} />
+          </div>
+          <Input
+            label="GSTIN"
+            maxLength={15}
+            placeholder="33ABCDE1234F1Z5"
+            value={form.gstin}
+            onChange={(e) => set('gstin', e.target.value.toUpperCase())}
+            error={errors.gstin}
+          />
+        </form>
+      </Modal>
+    </Card>
   );
 }
 

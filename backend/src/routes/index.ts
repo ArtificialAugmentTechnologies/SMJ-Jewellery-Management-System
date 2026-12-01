@@ -14,6 +14,7 @@ import * as parties from '../controllers/partyController.js';
 import * as distributions from '../controllers/distributionController.js';
 import * as invoicesCtl from '../controllers/invoiceController.js';
 import * as reports from '../controllers/reportController.js';
+import * as settings from '../controllers/settingsController.js';
 
 export function buildRouter({ loginRateLimit = true } = {}) {
   const r = Router();
@@ -52,6 +53,10 @@ export function buildRouter({ loginRateLimit = true } = {}) {
   r.get('/gold-rates/current', rates.currentRate);
   r.get('/gold-rates', rates.rateHistory);
   r.post('/gold-rates', requireAdmin, rates.createRate);
+
+  // Shop details printed on bills
+  r.get('/settings/store', settings.getStore);
+  r.put('/settings/store', requireAdmin, settings.updateStore);
 
   r.get('/customers', customersCtl.listCustomers);
   r.get('/customers/lookup', customersCtl.lookupByMobile);

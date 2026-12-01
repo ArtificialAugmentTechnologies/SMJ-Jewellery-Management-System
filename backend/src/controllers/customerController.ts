@@ -8,12 +8,16 @@ import { conflict, notFound } from '../utils/errors.js';
 
 const createSchema = z.object({
   name: v.name,
+  name_ta: v.optionalText(120),
+  name_hi: v.optionalText(120),
   email: v.optionalEmail,
   mobile_number: v.mobile,
 });
 
 const updateSchema = z.object({
   name: v.name.optional(),
+  name_ta: v.optionalText(120),
+  name_hi: v.optionalText(120),
   email: v.optionalEmail,
   mobile_number: v.mobile.optional(),
 });
@@ -44,7 +48,7 @@ export async function listCustomers(req: Request, res: Response) {
   const f = [sql`TRUE`];
   if (q.search) {
     const s = '%' + q.search + '%';
-    f.push(sql`(c.name ILIKE ${s} OR c.mobile_number ILIKE ${s} OR c.email ILIKE ${s})`);
+    f.push(sql`(c.name ILIKE ${s} OR c.name_ta ILIKE ${s} OR c.name_hi ILIKE ${s} OR c.mobile_number ILIKE ${s} OR c.email ILIKE ${s})`);
   }
   if (q.has_bills === 'with') f.push(sql`EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)`);
   if (q.has_bills === 'without') f.push(sql`NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)`);
@@ -56,7 +60,7 @@ export async function listCustomers(req: Request, res: Response) {
   const where = sql.join(f, sql` AND `);
   // Totals per customer are computed once in a grouped join (each figure counts that customer's own bills).
   const rows = await db.execute(sql`
-    SELECT c.id, c.name, c.email, c.mobile_number AS "mobileNumber", c.created_at AS "createdAt",
+    SELECT c.id, c.name, c.name_ta AS "nameTa", c.name_hi AS "nameHi", c.email, c.mobile_number AS "mobileNumber", c.created_at AS "createdAt",
            COALESCE(s.invoice_count, 0)::int AS "invoiceCount",
            COALESCE(s.total_purchases, 0) AS "totalPurchases",
            s.last_purchase AS "lastPurchase"
@@ -126,7 +130,13 @@ export async function createCustomer(req: Request, res: Response) {
   }
   const [row] = await db
     .insert(customers)
-    .values({ name: body.name, email: body.email ?? null, mobileNumber: body.mobile_number })
+    .values({
+      name: body.name,
+      nameTa: body.name_ta || null,
+      nameHi: body.name_hi || null,
+      email: body.email ?? null,
+      mobileNumber: body.mobile_number,
+    })
     .returning();
   res.status(201).json({ data: row });
 }
@@ -138,6 +148,8 @@ export async function updateCustomer(req: Request, res: Response) {
     .update(customers)
     .set({
       ...(body.name !== undefined && { name: body.name }),
+      ...(body.name_ta !== undefined && { nameTa: body.name_ta || null }),
+      ...(body.name_hi !== undefined && { nameHi: body.name_hi || null }),
       ...(body.email !== undefined && { email: body.email }),
       ...(body.mobile_number !== undefined && { mobileNumber: body.mobile_number }),
       updatedAt: new Date(),

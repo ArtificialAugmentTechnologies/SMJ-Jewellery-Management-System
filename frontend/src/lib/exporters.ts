@@ -184,7 +184,7 @@ export function buildInvoicePdf(inv: Invoice) {
   const totalsTop = y;
   const rows: [string, string][] = [
     ['Total Weight', `${num(inv.totalWeight).toFixed(3)} g`],
-    ['Gold Amount', rs(inv.goldAmount)],
+    ['Amount', rs(inv.goldAmount)],
     ['Making Charges', rs(inv.makingCharges)],
     ['Subtotal', rs(inv.subtotal)],
     [pdfPct('Item Discounts', inv.itemDiscount, inv.subtotal), `- ${rs(inv.itemDiscount)}`],

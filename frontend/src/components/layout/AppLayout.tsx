@@ -23,6 +23,7 @@ import {
 import { LANGS, useI18n, type Lang } from '../../i18n';
 import { useAuth, useMode, useRate, useTheme, type Mode } from '../../context/AppProviders';
 import { formatMoney } from '../../lib/format';
+import { loadStoreDetails } from '../../lib/store';
 import { cx } from '../ui';
 import { DailyRateReminder, OPEN_RATE_REMINDER_EVENT, isRateStale } from './DailyRateReminder';
 
@@ -288,6 +289,10 @@ export default function AppLayout() {
   const { mode, setMode } = useMode();
 
   useEffect(() => setOpen(false), [location.pathname]);
+  // Shop details for bills (saved in Settings), loaded once after sign-in.
+  useEffect(() => {
+    void loadStoreDetails();
+  }, []);
   // Opening a retail-only or wholesale-only page (e.g. from a link) switches the app to that mode.
   useEffect(() => {
     const owner = modeOfPath(location.pathname);

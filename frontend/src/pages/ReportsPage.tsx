@@ -30,6 +30,8 @@ const ONLY: Partial<Record<ReportName, Mode>> = {
   'wholesale-sales': 'wholesale',
   'stock-outward': 'wholesale',
   'returned-items': 'wholesale',
+  // Retail bills are paid at the counter; only wholesale bills carry a balance.
+  'outstanding-payments': 'wholesale',
 };
 
 const MONEY = new Set(['gst_amount', 'retail_total', 'wholesale_total', 'discount', 'grand_total', 'amount_paid', 'gold_amount', 'making_charges', 'gold_rate', 'total_amount', 'unit_price', 'balance']);

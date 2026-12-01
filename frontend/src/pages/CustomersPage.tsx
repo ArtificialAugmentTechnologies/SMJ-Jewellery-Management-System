@@ -6,6 +6,8 @@ import { useToast } from '../context/AppProviders';
 import { api, ApiError } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
 import { dateInputToIso, digitsOnly, formatDate, formatMoney, num } from '../lib/format';
+import { localName } from '../lib/transliterate';
+import { LocalNameFields } from '../components/LocalNameFields';
 import type { Customer, CustomerDetail } from '../lib/types';
 import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader, PageLoader, Select, StatCard } from '../components/ui';
 import { PaymentBadge } from '../components/badges';
@@ -123,7 +125,7 @@ export default function CustomersPage() {
           onRowClick={(r) => navigate(`/customers/${r.id}`)}
           empty={t('common.noData')}
           columns={[
-            { key: 'n', header: t('common.name'), render: (r) => <span className="font-medium">{r.name}</span> },
+            { key: 'n', header: t('common.name'), render: (r) => <span className="font-medium">{localName(lang, r.name, r.nameTa, r.nameHi)}</span> },
             { key: 'm', header: t('common.mobile'), render: (r) => r.mobileNumber },
             { key: 'e', header: t('common.email'), render: (r) => r.email ?? '—', hideSm: true },
             { key: 'b', header: t('customers.bills'), align: 'right', render: (r) => r.invoiceCount ?? 0, hideSm: true },
@@ -172,7 +174,7 @@ export function CustomerDetailPage() {
         <ArrowLeft className="h-4 w-4" /> {t('customers.title')}
       </Link>
       <PageHeader
-        title={c.name}
+        title={localName(lang, c.name, c.nameTa, c.nameHi)}
         subtitle={t('customers.since', { date: formatDate(c.createdAt, lang) })}
         actions={
           <>
@@ -257,12 +259,16 @@ function EditCustomerModal({ customer, onClose, onSaved }: { customer: Customer 
   const { t, te } = useI18n();
   const notify = useToast();
   const [form, setForm] = useState({ name: '', email: '', mobile_number: '' });
+  const [local, setLocal] = useState({ nameTa: '', nameHi: '' });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [openedFor, setOpenedFor] = useState<number | null>(null);
   if ((customer?.id ?? null) !== openedFor) {
     setOpenedFor(customer?.id ?? null);
-    if (customer) setForm({ name: customer.name, email: customer.email ?? '', mobile_number: customer.mobileNumber });
+    if (customer) {
+      setForm({ name: customer.name, email: customer.email ?? '', mobile_number: customer.mobileNumber });
+      setLocal({ nameTa: customer.nameTa ?? '', nameHi: customer.nameHi ?? '' });
+    }
     setErrors({});
   }
 
@@ -276,7 +282,12 @@ function EditCustomerModal({ customer, onClose, onSaved }: { customer: Customer 
     if (Object.keys(errs).length) return;
     setSaving(true);
     try {
-      await api.patch(`/customers/${customer.id}`, { ...form, email: form.email || null });
+      await api.patch(`/customers/${customer.id}`, {
+        ...form,
+        email: form.email || null,
+        name_ta: local.nameTa.trim() || null,
+        name_hi: local.nameHi.trim() || null,
+      });
       notify(t('customers.saved'));
       onSaved();
     } catch (err) {
@@ -305,6 +316,7 @@ function EditCustomerModal({ customer, onClose, onSaved }: { customer: Customer 
     >
       <form id="edit-customer" onSubmit={submit} className="space-y-3">
         <Input label={t('common.name')} required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} error={errors.name} />
+        <LocalNameFields name={form.name} nameTa={local.nameTa} nameHi={local.nameHi} onChange={setLocal} />
         <Input label={t('common.email')} type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
         <Input
           label={t('common.mobile')}

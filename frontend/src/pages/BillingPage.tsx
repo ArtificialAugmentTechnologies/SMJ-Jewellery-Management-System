@@ -6,6 +6,7 @@ import { useAuth, useMode, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
 import { dateInputToIso, formatDateTime, formatMoney, formatWeight, num } from '../lib/format';
+import { localName } from '../lib/transliterate';
 import { downloadCsv, downloadInvoicePdf } from '../lib/exporters';
 import { PAYMENT_METHODS, type Invoice, type InvoiceRow, type PaymentMethod } from '../lib/types';
 import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader, PageLoader, Select } from '../components/ui';
@@ -31,7 +32,9 @@ export default function BillingPage() {
   // The Retail / Wholesale switch decides which bills are listed.
   const { mode: type } = useMode();
   const [gst, setGst] = useState(params.get('gst') ?? '');
-  const [status, setStatus] = useState(params.get('status') ?? '');
+  const [statusInput, setStatus] = useState(params.get('status') ?? '');
+  // Retail has no unpaid / outstanding bills to filter by; those apply to wholesale only.
+  const status = type === 'retail' && (statusInput === 'unpaid' || statusInput === 'outstanding') ? '' : statusInput;
   const [from, setFrom] = useState(params.get('from') ?? '');
   const [to, setTo] = useState(params.get('to') ?? '');
   const [limit, setLimit] = useState(50);
@@ -102,9 +105,13 @@ export default function BillingPage() {
             value={status}
             onChange={(e) => setStatus(e.target.value)}
             placeholder={t('common.all')}
+            // "Unpaid" and "Outstanding" are for wholesale (credit) bills only.
             options={[
-              ...(['paid', 'partial', 'unpaid'] as const).map((s) => ({ value: s, label: t(`paymentStatus.${s}`) })),
-              { value: 'outstanding', label: t('dashboard.outstanding') },
+              ...(type === 'wholesale' ? (['paid', 'partial', 'unpaid'] as const) : (['paid', 'partial'] as const)).map((s) => ({
+                value: s,
+                label: t(`paymentStatus.${s}`),
+              })),
+              ...(type === 'wholesale' ? [{ value: 'outstanding', label: t('dashboard.outstanding') }] : []),
             ]}
           />
           <div className="flex items-end lg:col-span-5">
@@ -132,7 +139,7 @@ export default function BillingPage() {
               header: t('billing.customerName'),
               render: (r) => (
                 <div>
-                  <p>{r.owner_name}</p>
+                  <p>{localName(lang, r.owner_name, r.owner_name_ta, r.owner_name_hi)}</p>
                   <p className="text-xs text-muted md:hidden">{r.owner_mobile}</p>
                 </div>
               ),
@@ -281,7 +288,7 @@ export function InvoicePage() {
 /** Admin: edit a saved bill with the same step-by-step flow used to create it. */
 export function InvoiceEditPage() {
   const { id } = useParams();
-  const { t, te } = useI18n();
+  const { t, te, lang } = useI18n();
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
   const { data: inv, loading, error } = useAsync(() => api.get<{ data: Invoice }>(`/invoices/${id}`).then((r) => r.data), [id]);
@@ -305,7 +312,7 @@ export function InvoiceEditPage() {
         ownerCard={
           <Card className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <p className="font-medium text-ink">{owner.name}</p>
+              <p className="font-medium text-ink">{localName(lang, owner.name, inv.customer?.nameTa, inv.customer?.nameHi)}</p>
               <p className="text-sm text-muted">{owner.mobileNumber}</p>
             </div>
             <span className="tabular text-sm font-semibold text-gold-700 dark:text-gold-300">{inv.invoiceNumber}</span>

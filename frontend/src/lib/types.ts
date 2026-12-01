@@ -25,6 +25,10 @@ export interface ExchangeItem {
   rate: string;
   amount: string;
 }
+export type StockUnit = 'piece' | 'gram';
+export const STOCK_UNITS: StockUnit[] = ['piece', 'gram'];
+/** True when the product's stock is a weight in grams (sold by weight). */
+export const byWeight = (p: { stockUnit?: StockUnit } | null | undefined) => p?.stockUnit === 'gram';
 export type MovementType = 'inward' | 'outward' | 'sold' | 'returned';
 
 export const CATEGORIES: Category[] = ['Tumbler', 'Chain', 'Anklet', 'Ring'];
@@ -51,6 +55,9 @@ export interface GoldRate {
 export interface Customer {
   id: number;
   name: string;
+  /** Corrected Tamil / Hindi spelling; empty = converted automatically. */
+  nameTa?: string | null;
+  nameHi?: string | null;
   email: string | null;
   mobileNumber: string;
   createdAt: string;
@@ -92,7 +99,11 @@ export interface Product {
   description: string | null;
   weight: string;
   quantity: number;
+  /** Per piece, or per gram when stockUnit is 'gram'. */
   purchasePrice: string;
+  /** 'piece' = counted in pieces (quantity); 'gram' = sold by weight, stock in grams (stockWeight). */
+  stockUnit: StockUnit;
+  stockWeight: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -158,7 +169,7 @@ export interface Invoice {
   paymentStatus: PaymentStatus;
   notes: string | null;
   createdByName: string | null;
-  customer: { id: number; name: string; mobileNumber: string; email: string | null } | null;
+  customer: { id: number; name: string; nameTa?: string | null; nameHi?: string | null; mobileNumber: string; email: string | null } | null;
   party: { id: number; name: string; mobileNumber: string; email: string | null; address: string | null; partyType: PartyType } | null;
   items: InvoiceItem[];
   payments: {
@@ -182,6 +193,8 @@ export interface InvoiceRow {
   payment_status: PaymentStatus;
   gst_amount?: string;
   owner_name: string;
+  owner_name_ta?: string | null;
+  owner_name_hi?: string | null;
   owner_mobile: string;
 }
 

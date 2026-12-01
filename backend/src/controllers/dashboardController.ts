@@ -19,7 +19,7 @@ export async function summary(req: Request, res: Response) {
         (SELECT count(*) FROM customers)                                                   AS total_customers,
         (SELECT count(*) FROM products)                                                    AS total_products,
         (SELECT COALESCE(sum(quantity), 0) FROM products)                                  AS available_stock,
-        (SELECT COALESCE(sum(weight * quantity), 0) FROM products)                         AS available_weight,
+        (SELECT COALESCE(sum(weight * quantity), 0) + COALESCE(sum(stock_weight), 0) FROM products) AS available_weight,
         (SELECT count(*) FROM invoices WHERE invoice_type = 'retail')                      AS retail_count,
         (SELECT count(*) FROM invoices
            WHERE invoice_date >= (date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata')
@@ -39,6 +39,7 @@ export async function summary(req: Request, res: Response) {
     db.execute(sql`
       SELECT i.id, i.invoice_number, i.invoice_type, i.invoice_date, i.grand_total, i.payment_status,
              COALESCE(c.name, p.name) AS owner_name,
+             c.name_ta AS owner_name_ta, c.name_hi AS owner_name_hi,
              COALESCE(c.mobile_number, p.mobile_number) AS owner_mobile
       FROM invoices i
       LEFT JOIN customers c ON c.id = i.customer_id

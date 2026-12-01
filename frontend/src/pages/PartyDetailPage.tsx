@@ -6,6 +6,7 @@ import { useAuth } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { formatDate, formatDateTime, formatInt, formatMoney, num } from '../lib/format';
+import { localName } from '../lib/transliterate';
 import type { Movement, Party, PartyType, PaymentStatus } from '../lib/types';
 import { Badge, Button, Card, DataTable, PageHeader, PageLoader, StatCard, Tabs } from '../components/ui';
 import { MovementBadge, PaymentBadge } from '../components/badges';
@@ -56,7 +57,7 @@ export default function PartyDetailPage() {
         <ArrowLeft className="h-4 w-4" /> {t(`partyTypesPlural.${p.partyType}`)}
       </Link>
       <PageHeader
-        title={p.name}
+        title={localName(lang, p.name)}
         subtitle={t('wholesale.detailsTitle', { type: typeLabel })}
         actions={
           <>

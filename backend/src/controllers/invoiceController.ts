@@ -197,6 +197,7 @@ export async function listInvoices(req: Request, res: Response) {
     SELECT i.id, i.invoice_number, i.invoice_type, i.invoice_date, i.total_weight, i.grand_total,
            i.amount_paid, i.payment_status, i.gst_amount,
            COALESCE(c.name, p.name) AS owner_name,
+           c.name_ta AS owner_name_ta, c.name_hi AS owner_name_hi,
            COALESCE(c.mobile_number, p.mobile_number) AS owner_mobile
     FROM invoices i
     LEFT JOIN customers c ON c.id = i.customer_id

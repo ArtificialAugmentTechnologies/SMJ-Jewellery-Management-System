@@ -3,7 +3,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../config/db.js';
 import { parseBody, parseQuery, v } from '../middleware/validate.js';
-import { CATEGORIES, METALS, products } from '../models/schema.js';
+import { CATEGORIES, METALS, STOCK_UNITS, products } from '../models/schema.js';
 import { incrementStock, recordMovement, totalWeight } from '../services/stockService.js';
 import { notFound } from '../utils/errors.js';
 
@@ -15,6 +15,8 @@ const inwardSchema = z
     product_name: v.name.optional(),
     category: z.enum(CATEGORIES).optional(),
     metal: z.enum(METALS).optional(),
+    /** For a new product: piece, or gram (sold by weight: weight = grams received, price per gram). */
+    stock_unit: z.enum(STOCK_UNITS).optional(),
     description: v.optionalText(1000),
     weight: v.decimal(3, { positive: true, max: 100_000 }), // weight per piece (g)
     quantity: v.int(1, 100_000),
@@ -48,17 +50,20 @@ export async function stockInward(req: Request, res: Response) {
             category: body.category!,
             metal: body.metal ?? 'gold',
             description: body.description ?? null,
-            weight: body.weight,
+            weight: body.stock_unit === 'gram' ? '0' : body.weight,
             purchasePrice: body.purchase_price,
             quantity: 0,
+            stockUnit: body.stock_unit ?? 'piece',
           })
           .returning();
       }
     }
-    await incrementStock(tx, product.id, body.quantity);
+    // Pieces: quantity pieces of `weight` g each. Sold by weight: `weight` × quantity grams are added.
+    const byWeight = product.stockUnit === 'gram';
+    await incrementStock(tx, product.id, body.quantity, totalWeight(body.weight, body.quantity));
     const [updated] = await tx
       .update(products)
-      .set({ purchasePrice: body.purchase_price, weight: body.weight, updatedAt: new Date() })
+      .set({ purchasePrice: body.purchase_price, ...(byWeight ? {} : { weight: body.weight }), updatedAt: new Date() })
       .where(eq(products.id, product.id))
       .returning();
     const movement = await recordMovement(tx, {
@@ -148,7 +153,7 @@ export async function stockSummary(req: Request, res: Response) {
     WHERE ${scope === 'retail' ? RETAIL_MOVEMENTS : sql`TRUE`}
   `);
   const available = await db.execute(sql`
-    SELECT COALESCE(sum(quantity), 0) AS available, COALESCE(sum(quantity * weight), 0) AS available_weight
+    SELECT COALESCE(sum(quantity), 0) AS available, COALESCE(sum(quantity * weight), 0) + COALESCE(sum(stock_weight), 0) AS available_weight
     FROM products
   `);
   const withParties = await db.execute(sql`
@@ -157,7 +162,7 @@ export async function stockSummary(req: Request, res: Response) {
   `);
   const byCategory = await db.execute(sql`
     SELECT category, count(*) AS products, COALESCE(sum(quantity), 0) AS quantity,
-           COALESCE(sum(quantity * weight), 0) AS weight
+           COALESCE(sum(quantity * weight), 0) + COALESCE(sum(stock_weight), 0) AS weight
     FROM products GROUP BY category ORDER BY category
   `);
   res.json({

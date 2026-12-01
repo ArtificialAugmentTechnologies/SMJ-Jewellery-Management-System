@@ -7,7 +7,7 @@ import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { dateInputToIso, formatDateTime, formatInt, formatWeight, num, toDateTimeInput } from '../lib/format';
 import { downloadCsv } from '../lib/exporters';
-import { CATEGORIES, METALS, type Category, type Metal, type Movement, type MovementType, type Party, type Product } from '../lib/types';
+import { CATEGORIES, METALS, STOCK_UNITS, byWeight, type Category, type Metal, type Movement, type MovementType, type Party, type Product, type StockUnit } from '../lib/types';
 import { Alert, Button, Card, CardHeader, DataTable, Input, PageHeader, Select, StatCard, Tabs, Textarea } from '../components/ui';
 import { MovementBadge } from '../components/badges';
 
@@ -111,6 +111,7 @@ function InwardForm({ onSaved }: { onSaved: () => void }) {
     category: 'Ring' as Category,
     metal: 'silver' as Metal,
     description: '',
+    stock_unit: 'piece' as StockUnit,
     weight: '',
     quantity: '',
     purchase_price: '',
@@ -120,10 +121,18 @@ function InwardForm({ onSaved }: { onSaved: () => void }) {
   };
   const [f, setF] = useState(blank);
   const [saving, setSaving] = useState(false);
+  // Sold by weight: the weight box is the grams received and the price is per gram (no piece count).
+  const picked = products?.find((x) => x.id === Number(f.product_id));
+  const gramMode = mode === 'existing' ? byWeight(picked) : f.stock_unit === 'gram';
 
   function pickProduct(id: string) {
     const p = products?.find((x) => x.id === Number(id));
-    setF({ ...f, product_id: id, weight: p ? String(num(p.weight)) : f.weight, purchase_price: p ? String(num(p.purchasePrice)) : f.purchase_price });
+    setF({
+      ...f,
+      product_id: id,
+      weight: p && !byWeight(p) ? String(num(p.weight)) : '',
+      purchase_price: p ? String(num(p.purchasePrice)) : f.purchase_price,
+    });
   }
 
   async function submit(e: FormEvent) {
@@ -133,9 +142,9 @@ function InwardForm({ onSaved }: { onSaved: () => void }) {
       await api.post('/stock/inward', {
         ...(mode === 'existing'
           ? { product_id: Number(f.product_id) }
-          : { product_name: f.product_name, category: f.category, metal: f.metal, description: f.description || null }),
+          : { product_name: f.product_name, category: f.category, metal: f.metal, description: f.description || null, stock_unit: f.stock_unit }),
         weight: f.weight,
-        quantity: Number(f.quantity),
+        quantity: gramMode ? 1 : Number(f.quantity),
         purchase_price: f.purchase_price || '0',
         supplier_details: f.supplier_details || null,
         date: new Date(f.date).toISOString(),
@@ -175,7 +184,10 @@ function InwardForm({ onSaved }: { onSaved: () => void }) {
             value={f.product_id}
             onChange={(e) => pickProduct(e.target.value)}
             placeholder={t('stock.selectProduct')}
-            options={(products ?? []).map((p) => ({ value: p.id, label: `${p.productName} (${t(`categories.${p.category}`)}) · ${p.quantity}` }))}
+            options={(products ?? []).map((p) => ({
+              value: p.id,
+              label: `${p.productName} (${t(`categories.${p.category}`)}) · ${byWeight(p) ? `${num(p.stockWeight).toFixed(3)} g` : p.quantity}`,
+            }))}
             wrapClassName="sm:col-span-2"
           />
         ) : (
@@ -195,17 +207,46 @@ function InwardForm({ onSaved }: { onSaved: () => void }) {
               options={METALS.map((m) => ({ value: m, label: t(`metals.${m}`) }))}
             />
             <Input label={t('items.description')} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} />
+            <Select
+              label={t('products.soldBy')}
+              value={f.stock_unit}
+              onChange={(e) => setF({ ...f, stock_unit: e.target.value as StockUnit })}
+              options={STOCK_UNITS.map((u) => ({ value: u, label: t(`products.soldBy_${u}`) }))}
+            />
           </>
         )}
-        <Input label={t('items.weightPerPiece')} type="number" min="0.001" step="0.001" required value={f.weight} onChange={(e) => setF({ ...f, weight: e.target.value })} />
-        <Input label={t('items.quantity')} type="number" min="1" step="1" required value={f.quantity} onChange={(e) => setF({ ...f, quantity: e.target.value })} />
-        <Input label={t('stock.purchasePrice')} type="number" min="0" step="0.01" value={f.purchase_price} onChange={(e) => setF({ ...f, purchase_price: e.target.value })} />
+        <Input
+          label={t(gramMode ? 'stock.weightReceived' : 'items.weightPerPiece')}
+          type="number"
+          min="0.001"
+          step="0.001"
+          required
+          value={f.weight}
+          onChange={(e) => setF({ ...f, weight: e.target.value })}
+        />
+        {!gramMode && (
+          <Input label={t('items.quantity')} type="number" min="1" step="1" required value={f.quantity} onChange={(e) => setF({ ...f, quantity: e.target.value })} />
+        )}
+        <Input
+          label={t(gramMode ? 'products.purchasePricePerGram' : 'stock.purchasePrice')}
+          type="number"
+          min="0"
+          step="0.01"
+          value={f.purchase_price}
+          onChange={(e) => setF({ ...f, purchase_price: e.target.value })}
+        />
         <Input label={t('common.date')} type="datetime-local" required value={f.date} onChange={(e) => setF({ ...f, date: e.target.value })} />
         <Textarea label={t('stock.supplier')} value={f.supplier_details} onChange={(e) => setF({ ...f, supplier_details: e.target.value })} wrapClassName="sm:col-span-2" maxLength={500} />
         <Textarea label={t('common.remarks')} value={f.remarks} onChange={(e) => setF({ ...f, remarks: e.target.value })} wrapClassName="sm:col-span-2" maxLength={500} />
         <div className="flex items-end justify-between gap-3 sm:col-span-2 lg:col-span-4">
           <p className="tabular text-sm text-muted">
-            {f.weight && f.quantity ? `${t('totals.totalWeight')}: ${formatWeight(num(f.weight) * num(f.quantity))}` : ''}
+            {gramMode
+              ? f.weight
+                ? `${t('totals.totalWeight')}: ${formatWeight(num(f.weight))}`
+                : ''
+              : f.weight && f.quantity
+                ? `${t('totals.totalWeight')}: ${formatWeight(num(f.weight) * num(f.quantity))}`
+                : ''}
           </p>
           <Button type="submit" icon={CheckCircle2} loading={saving}>
             {t('common.save')}
@@ -220,7 +261,11 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
   const { t, te } = useI18n();
   const notify = useToast();
   const navigate = useNavigate();
-  const { data: products } = useAsync(() => api.get<{ data: Product[] }>('/products', { in_stock: 'true', limit: 500 }).then((r) => r.data), []);
+  // Distributions are counted in pieces, so products sold by weight are left out.
+  const { data: products } = useAsync(
+    () => api.get<{ data: Product[] }>('/products', { in_stock: 'true', limit: 500 }).then((r) => r.data.filter((p) => !byWeight(p))),
+    [],
+  );
   const { data: parties } = useAsync(() => api.get<{ data: Party[] }>('/wholesale/parties', { active: 'true' }).then((r) => r.data), []);
   const [partyId, setPartyId] = useState(preselectParty ? String(preselectParty) : '');
   const [lineMemberId, setLineMemberId] = useState('');

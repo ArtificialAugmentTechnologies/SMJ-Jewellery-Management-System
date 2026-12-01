@@ -5,12 +5,13 @@ import { useI18n } from '../i18n';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { formatMoney, num } from '../lib/format';
+import { localName } from '../lib/transliterate';
 import type { Party } from '../lib/types';
 import { Badge, Button, Card, CardHeader, Input, PageHeader } from '../components/ui';
 import BillingFlow, { Stepper } from '../components/billing/BillingFlow';
 
 export default function WholesaleBillPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [params] = useSearchParams();
   const preselect = Number(params.get('party')) || null;
   const [selectedId, setSelectedId] = useState<number | null>(preselect);
@@ -51,7 +52,7 @@ export default function WholesaleBillPage() {
               <div>
                 <p className="text-xs text-muted">{t('retail.billingFor')}</p>
                 <p className="font-semibold text-ink">
-                  {owner.name} <span className="font-normal text-muted">· {owner.mobileNumber}</span>
+                  {localName(lang, owner.name)} <span className="font-normal text-muted">· {owner.mobileNumber}</span>
                 </p>
               </div>
               <Badge tone="gold">{t(`partyTypes.${owner.partyType}`)}</Badge>

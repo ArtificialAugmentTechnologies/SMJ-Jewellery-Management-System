@@ -62,7 +62,7 @@ after(async () => {
 });
 
 describe('Database', () => {
-  it('has exactly the 11 application tables in public schema', async () => {
+  it('has exactly the 12 application tables in public schema', async () => {
     const rows = await query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name`,
     );
@@ -70,7 +70,7 @@ describe('Database', () => {
       rows.map((r) => r.table_name),
       [
         'customers', 'gold_rates', 'invoice_items', 'invoices', 'payments', 'products',
-        'stock_movements', 'users', 'wholesale_distribution_items', 'wholesale_distributions', 'wholesale_parties',
+        'stock_movements', 'store_settings', 'users', 'wholesale_distribution_items', 'wholesale_distributions', 'wholesale_parties',
       ],
     );
   });
@@ -138,6 +138,22 @@ describe('Security', () => {
     assert.equal((await api('POST', '/stock/inward', {}, staffToken)).status, 403);
     assert.equal((await api('POST', '/wholesale/parties', {}, staffToken)).status, 403);
     assert.equal((await api('GET', '/dashboard', undefined, staffToken)).status, 200);
+  });
+
+  it('admin edits the store details printed on bills; staff can read but not change them', async () => {
+    assert.equal((await api('GET', '/settings/store')).body.data, null); // defaults until saved
+    const bad = await api('PUT', '/settings/store', { name: 'SMJ', gstin: 'NOT-A-GSTIN' });
+    assert.equal(bad.status, 400);
+    const ok = await api('PUT', '/settings/store', { name: ' SMJ Jewellery ', address: 'Main Road', phone: '9876543210', gstin: '33abcde1234f1z5' });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.data.name, 'SMJ Jewellery');
+    assert.equal(ok.body.data.gstin, '33ABCDE1234F1Z5');
+    // Saving again updates the same single row.
+    await api('PUT', '/settings/store', { name: 'SMJ Jewellery', address: 'Bazaar Street' });
+    const read = await api('GET', '/settings/store', undefined, staffToken);
+    assert.equal(read.body.data.address, 'Bazaar Street');
+    assert.equal(read.body.data.gstin, null);
+    assert.equal((await api('PUT', '/settings/store', { name: 'X' }, staffToken)).status, 403);
   });
 
   it('signs in with an allowed admin mobile number + one-time code (no password)', async () => {
@@ -682,5 +698,65 @@ describe('Dashboard and reports', () => {
 
   it('unknown report is rejected', async () => {
     assert.equal((await api('GET', '/reports/drop-tables')).status, 400);
+  });
+});
+
+describe('Products sold by weight', () => {
+  let buyerId = 0;
+  before(async () => {
+    const c = await api('POST', '/customers', { name: 'Weight Buyer', mobile_number: '9123456780' }, staffToken);
+    assert.equal(c.status, 201, JSON.stringify(c.body));
+    buyerId = c.body.data.id;
+  });
+
+  it('sells a product by weight: stock is kept in grams and a 1 g sale takes 1 g off', async () => {
+    const created = await api('POST', '/stock/inward', {
+      product_name: 'Loose Silver Chain',
+      category: 'Chain',
+      metal: 'silver',
+      stock_unit: 'gram',
+      weight: '750',
+      quantity: 1,
+      purchase_price: '184',
+    });
+    assert.equal(created.status, 201);
+    const looseId = created.body.data.product.id;
+    assert.equal(created.body.data.product.stockUnit, 'gram');
+    assert.equal(created.body.data.product.stockWeight, '750.000');
+    assert.equal(created.body.data.product.quantity, 0);
+    assert.equal(created.body.data.product.weight, '0.000');
+
+    const bill = await api('POST', '/invoices/retail', {
+      customer_id: buyerId,
+      items: [{ product_id: looseId, category: 'Chain', metal: 'silver', weight: '1', quantity: 1, making_charges: '0', discount: '0' }],
+    }, staffToken);
+    assert.equal(bill.status, 201);
+    let [p] = await query<{ stock_weight: string; quantity: number }>('SELECT stock_weight, quantity FROM products WHERE id = $1', [looseId]);
+    assert.equal(p.stock_weight, '749.000');
+    assert.equal(p.quantity, 0);
+
+    // More grams than are left is refused and nothing changes.
+    const tooMuch = await api('POST', '/invoices/retail', {
+      customer_id: buyerId,
+      items: [{ product_id: looseId, category: 'Chain', metal: 'silver', weight: '749.5', quantity: 1, making_charges: '0', discount: '0' }],
+    }, staffToken);
+    assert.equal(tooMuch.status, 409);
+    assert.equal(tooMuch.body.error.code, 'insufficient_stock');
+    [p] = await query('SELECT stock_weight, quantity FROM products WHERE id = $1', [looseId]);
+    assert.equal(p.stock_weight, '749.000');
+
+    // Editing the bill to 2 g puts the 1 g back and takes 2 g.
+    const edit = await api('PUT', `/invoices/${bill.body.data.id}`, {
+      items: [{ product_id: looseId, category: 'Chain', metal: 'silver', weight: '2', quantity: 1, making_charges: '0', discount: '0' }],
+    });
+    assert.equal(edit.status, 200, JSON.stringify(edit.body));
+    [p] = await query('SELECT stock_weight, quantity FROM products WHERE id = $1', [looseId]);
+    assert.equal(p.stock_weight, '748.000');
+
+    // In-stock filter knows about grams; switching to pieces is refused while grams are in stock.
+    const list = await api('GET', '/products?in_stock=true&category=Chain');
+    assert.ok(list.body.data.some((x: { id: number }) => x.id === looseId));
+    const lock = await api('PATCH', `/products/${looseId}`, { stock_unit: 'piece' });
+    assert.equal(lock.status, 409);
   });
 });

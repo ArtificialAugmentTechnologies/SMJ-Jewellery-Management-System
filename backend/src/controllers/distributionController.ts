@@ -63,6 +63,11 @@ export async function issueDistribution(req: Request, res: Response) {
       })
       .returning();
     for (const item of body.items) {
+      // Distributions are counted in pieces; products sold by weight are billed instead.
+      const [unit] = await tx.select({ stockUnit: products.stockUnit, name: products.productName }).from(products).where(eq(products.id, item.product_id));
+      if (unit?.stockUnit === 'gram') {
+        throw badRequest('sold_by_weight', `"${unit.name}" is sold by weight and can't be distributed in pieces. Bill it instead.`);
+      }
       const product = await decrementStock(tx, item.product_id, item.quantity);
       const weight = totalWeight(product.weight, item.quantity);
       await tx.insert(wholesaleDistributionItems).values({
