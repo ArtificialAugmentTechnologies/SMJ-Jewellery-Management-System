@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Mail, MapPin, PackageMinus, Pencil, Phone, Receipt } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth } from '../context/AppProviders';
@@ -11,6 +11,10 @@ import type { Movement, Party, PartyType, PaymentStatus } from '../lib/types';
 import { Badge, Button, Card, DataTable, PageHeader, PageLoader, StatCard, Tabs } from '../components/ui';
 import { MovementBadge, PaymentBadge } from '../components/badges';
 import { DistributionList, PartyFormModal } from './WholesalePage';
+import { SilverAccount } from '../components/wholesale/SilverAccount';
+import { SettlementPanel } from '../components/wholesale/Settlement';
+import { FEATURES } from '../lib/features';
+import { PartyBills } from '../components/wholesale/PartyBills';
 
 interface PartyDetail {
   id: number;
@@ -35,20 +39,24 @@ interface PartyDetail {
   movements: Movement[];
 }
 
-type Tab = 'distributions' | 'sales' | 'movements';
+type Tab = 'silver' | 'bills' | 'distributions' | 'sales' | 'movements' | 'settlement';
 
 export default function PartyDetailPage() {
   const { id } = useParams();
   const { t, lang } = useI18n();
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
-  const [tab, setTab] = useState<Tab>('distributions');
+  const [params, setParams] = useSearchParams();
+  const tabParam = params.get('tab') as Tab | null;
+  const setTab = (k: Tab) => setParams({ tab: k }, { replace: true });
   const [editOpen, setEditOpen] = useState(false);
   const { data: p, loading, reload } = useAsync(() => api.get<{ data: PartyDetail }>(`/wholesale/parties/${id}`).then((r) => r.data), [id]);
 
   if (loading && !p) return <PageLoader />;
   if (!p) return null;
   const typeLabel = t(`partyTypes.${p.partyType}`);
+  // Opens on the silver account; the distributions tab only exists with that feature switched on.
+  const tab: Tab = tabParam && (tabParam !== 'distributions' || FEATURES.stockDistribution) ? tabParam : 'silver';
   const s = p.stats;
 
   return (
@@ -66,9 +74,11 @@ export default function PartyDetailPage() {
                 <Button variant="outline" icon={Pencil} onClick={() => setEditOpen(true)}>
                   {t('common.edit')}
                 </Button>
-                <Button variant="outline" icon={PackageMinus} onClick={() => navigate(`/stock?tab=outward&party=${p.id}`)}>
-                  {t('wholesale.issueStock')}
-                </Button>
+                {FEATURES.stockDistribution && (
+                  <Button variant="outline" icon={PackageMinus} onClick={() => navigate(`/stock?tab=outward&party=${p.id}`)}>
+                    {t('wholesale.issueStock')}
+                  </Button>
+                )}
               </>
             )}
             <Button icon={Receipt} onClick={() => navigate(`/wholesale/new-bill?party=${p.id}`)}>
@@ -99,29 +109,43 @@ export default function PartyDetailPage() {
       </Card>
 
       <section className="mb-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <StatCard
-          label={p.partyType === 'shopkeeper' ? t('wholesale.stockReceived') : t('wholesale.stockDistributed')}
-          value={formatInt(s.stock_issued)}
-          tone="blue"
-        />
-        <StatCard label={t('wholesale.stockSold')} value={formatInt(s.stock_sold)} tone="gold" />
-        <StatCard label={t('wholesale.stockReturned')} value={formatInt(s.stock_returned)} tone="slate" />
-        <StatCard label={t('distribution.remainingItems')} value={formatInt(s.stock_remaining)} sub={t('distribution.formula')} tone="green" />
+        {FEATURES.stockDistribution && (
+          <>
+            <StatCard
+              label={p.partyType === 'shopkeeper' ? t('wholesale.stockReceived') : t('wholesale.stockDistributed')}
+              value={formatInt(s.stock_issued)}
+              tone="blue"
+            />
+            <StatCard label={t('wholesale.stockSold')} value={formatInt(s.stock_sold)} tone="gold" />
+            <StatCard label={t('wholesale.stockReturned')} value={formatInt(s.stock_returned)} tone="slate" />
+            <StatCard label={t('distribution.remainingItems')} value={formatInt(s.stock_remaining)} sub={t('distribution.formula')} tone="green" />
+          </>
+        )}
         <StatCard label={t('wholesale.salesTotal')} value={formatMoney(s.sales_total)} sub={t('dashboard.invoicesCount', { count: s.invoice_count })} tone="gold" />
-        <StatCard label={t('wholesale.outstanding')} value={formatMoney(s.outstanding)} tone={num(s.outstanding) > 0 ? 'rose' : 'green'} />
+        <StatCard
+          label={t('wholesale.outstanding')}
+          value={formatMoney(s.outstanding)}
+          tone={num(s.outstanding) > 0 ? 'rose' : 'green'}
+        />
       </section>
 
       <Tabs<Tab>
         value={tab}
         onChange={setTab}
         tabs={[
-          { key: 'distributions', label: t('wholesale.distributions') },
+          { key: 'silver', label: t('silver.account') },
+          { key: 'bills', label: t('statement.bills') },
+          ...(FEATURES.stockDistribution ? [{ key: 'distributions' as const, label: t('wholesale.distributions') }] : []),
           { key: 'sales', label: t('wholesale.salesTransactions') },
           { key: 'movements', label: t('wholesale.transactionHistory') },
+          { key: 'settlement', label: t('settlement.tab') },
         ]}
       />
 
-      {tab === 'distributions' && <DistributionList partyId={p.id} />}
+      {tab === 'silver' && <SilverAccount partyId={p.id} onChanged={reload} />}
+      {tab === 'bills' && <PartyBills partyId={p.id} />}
+      {tab === 'settlement' && <SettlementPanel partyId={p.id} />}
+      {tab === 'distributions' && FEATURES.stockDistribution && <DistributionList partyId={p.id} />}
       {tab === 'sales' && (
         <Card>
           <DataTable

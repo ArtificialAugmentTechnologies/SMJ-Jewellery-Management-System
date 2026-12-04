@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { getDb } from '../config/db.js';
 import { parseBody, parseId, parseQuery, v } from '../middleware/validate.js';
 import { CATEGORIES, METALS, PAYMENT_METHODS } from '../models/schema.js';
-import { addPayment, createInvoice, getInvoiceDetail, updateInvoice } from '../services/invoiceService.js';
+import { addPayment, createChildBill, createInvoice, getInvoiceDetail, updateInvoice } from '../services/invoiceService.js';
 
 const itemSchema = z.object({
   product_id: z.coerce.number().int().positive().optional().nullable(),
@@ -16,6 +16,8 @@ const itemSchema = z.object({
   quantity: v.int(1, 10_000),
   making_charges: v.decimal(2, { max: 100_000_000 }).default('0'),
   discount: v.decimal(2, { max: 100_000_000 }).default('0'),
+  /** Silver bills (shopkeeper / line member): purity % of the line; 100% when left out. */
+  touch: v.decimal(2, { positive: true, max: 100 }).optional().nullable(),
 });
 
 const paymentSchema = z.object({
@@ -25,6 +27,8 @@ const paymentSchema = z.object({
 });
 
 const exchangeSchema = z.object({
+  /** item = old jewellery; silver = pure silver given in exchange (gross × touch, valued at the rate). */
+  kind: z.enum(['item', 'silver']).default('item'),
   item_name: z.string().trim().min(1, 'Enter the old item name').max(150),
   category: z.enum(CATEGORIES).optional().nullable(),
   metal: z.enum(METALS).optional().nullable(),
@@ -227,4 +231,35 @@ export async function recordPayment(req: Request, res: Response) {
     addPayment(tx, id, { amount: body.amount, method: body.method, reference: body.reference, date: body.date }, req.user!.id),
   );
   res.status(201).json({ data: await getInvoiceDetail(db, id) });
+}
+
+// Rs per gram, up to 5 decimals (a per-kg rate / 1000, e.g. 178.575).
+const rate = v.decimal(5, { positive: true, max: 1_000_000 });
+const childBillSchema = z.object({
+  date: v.dateTime,
+  /** Section A: silver / products taken on this visit. */
+  items: z.array(itemSchema).max(100).default([]),
+  /** Section B: returns - pure silver (gross + touch), cash, or product pieces. */
+  returns: z
+    .array(
+      z.discriminatedUnion('type', [
+        z.object({ type: z.literal('silver'), gross_weight: v.decimal(3, { positive: true, max: 10_000_000 }), touch: v.decimal(2, { positive: true, max: 100 }), rate }),
+        z.object({ type: z.literal('cash'), amount: v.decimal(2, { positive: true, max: 1_000_000_000 }), rate, method: z.enum(PAYMENT_METHODS).optional() }),
+        z.object({ type: z.literal('product'), product_id: z.coerce.number().int().positive(), quantity: v.int(1, 100_000), touch: v.decimal(2, { positive: true, max: 100 }), rate }),
+      ]),
+    )
+    .max(50)
+    .default([]),
+  notes: v.optionalText(1000),
+});
+
+/** A child bill on a parent silver bill (the parent itself is never changed). */
+export async function createChild(req: Request, res: Response) {
+  const parentId = parseId(req);
+  const body = parseBody(childBillSchema, req);
+  const db = getDb();
+  const child = await db.transaction((tx) =>
+    createChildBill(tx, { parentId, date: body.date, items: body.items, returns: body.returns, notes: body.notes, userId: req.user!.id }),
+  );
+  res.status(201).json({ data: await getInvoiceDetail(db, child.id) });
 }

@@ -7,6 +7,7 @@ import { gstTypeOf, type Invoice } from '../../lib/types';
 import { PaymentBadge } from '../badges';
 import { Logo } from '../layout/AppLayout';
 import { cx } from '../ui';
+import { formatGramsExact } from '../../lib/silver';
 
 /** Printable invoice. Rendered on screen and printed via window.print(). */
 export default function InvoiceView({ invoice, draft = false }: { invoice: Invoice; draft?: boolean }) {
@@ -38,6 +39,14 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
             {invoice.invoiceType === 'retail' ? t('invoice.retailTitle') : t('invoice.wholesaleTitle')}
           </p>
           <p className="tabular text-sm font-semibold text-ink">{invoice.invoiceNumber}</p>
+          {/* Parent / child silver bills say which they are. */}
+          {invoice.parentInvoice ? (
+            <p className="text-xs font-medium text-gold-700 dark:text-gold-300">
+              {t('childBill.label')} · {t('childBill.parent')}: {invoice.parentInvoice.invoiceNumber}
+            </p>
+          ) : invoice.silverBill ? (
+            <p className="text-xs font-medium text-gold-700 dark:text-gold-300">{t('childBill.parentLabel')}</p>
+          ) : null}
         </div>
       </header>
 
@@ -91,7 +100,15 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
                     {it.description ? ` · ${it.description}` : ''}
                   </p>
                 </td>
-                <td className="px-2 py-2 text-right">{num(it.weight).toFixed(3)}</td>
+                <td className="px-2 py-2 text-right">
+                  {num(it.weight).toFixed(3)}
+                  {/* Silver bill line: touch and pure weight (weight × qty × touch ÷ 100). */}
+                  {it.touch && (
+                    <span className="block whitespace-nowrap text-xs text-muted">
+                      {num(it.touch)}% · {num(it.pureWeight).toFixed(3)} g {t('silver.pure')}
+                    </span>
+                  )}
+                </td>
                 <td className="px-2 py-2 text-right">{it.quantity}</td>
                 <td className="px-2 py-2 text-right">{formatMoney(it.goldRate)}</td>
                 <td className="px-2 py-2 text-right">{formatMoney(it.goldAmount)}</td>
@@ -112,6 +129,49 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
           </tbody>
         </table>
       </div>
+
+      {/* Section B of a child bill: pure silver, cash and products returned, each with its receipt. */}
+      {!!invoice.silverReturns?.length && (
+        <div className="mt-4 overflow-x-auto">
+          <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-muted">{t('childBill.sectionB')}</p>
+          <table className="w-full min-w-[560px] text-sm">
+            <thead>
+              <tr className="border-y border-line bg-surface-2/70 text-xs uppercase tracking-wide text-muted">
+                <th className="px-2 py-2 text-left">{t('receipt.number')}</th>
+                <th className="px-2 py-2 text-left">{t('common.type')}</th>
+                <th className="px-2 py-2 text-right">{t('silver.physicalWeight')}</th>
+                <th className="px-2 py-2 text-right">{t('silver.touch')}</th>
+                <th className="px-2 py-2 text-right">{t('silver.rate')}</th>
+                <th className="px-2 py-2 text-right">{t('silver.pureWeight')}</th>
+                <th className="px-2 py-2 text-right">{t('childBill.value')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {invoice.silverReturns.map((r) => (
+                <tr key={r.id} className="border-b border-line">
+                  <td className="tabular px-2 py-2 text-xs">{r.receipt_number ?? '—'}</td>
+                  <td className="px-2 py-2">
+                    {t(`silver.types.${r.entry_type}`)}
+                    {r.pieces ? <span className="text-xs text-muted"> · {r.pieces} {t('common.pieces')}</span> : null}
+                  </td>
+                  <td className="tabular px-2 py-2 text-right">{r.gross_weight ? `${num(r.gross_weight).toFixed(3)} g` : '—'}</td>
+                  <td className="tabular px-2 py-2 text-right">{r.touch ? `${num(r.touch)}%` : '—'}</td>
+                  <td className="tabular px-2 py-2 text-right">{r.silver_rate ? formatMoney(r.silver_rate) : '—'}</td>
+                  <td className="tabular px-2 py-2 text-right">− {num(r.pure_weight).toFixed(3)} g</td>
+                  <td className="tabular px-2 py-2 text-right font-semibold text-ink">{r.amount ? `− ${formatMoney(r.amount)}` : '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Parent bill: its child bills (later visits). */}
+      {!!invoice.childInvoices?.length && (
+        <p className="mt-3 text-xs text-muted">
+          {t('childBill.list')}: {invoice.childInvoices.map((c) => c.invoiceNumber).join(', ')}
+        </p>
+      )}
 
       {/* Old items taken in exchange. */}
       {!!invoice.exchangeItems?.length && (
@@ -135,9 +195,12 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
                 <tr key={i} className="border-b border-line align-top">
                   <td className="px-2 py-2 text-muted">{i + 1}</td>
                   <td className="px-2 py-2">
-                    <p className="font-medium text-ink">{e.item_name}</p>
+                    <p className="font-medium text-ink">{e.kind === 'silver' ? t('exchange.pureSilver') : e.item_name}</p>
                     <p className="text-xs text-muted">
-                      {[e.category && t(`categories.${e.category}`), e.metal && t(`metals.${e.metal}`), e.description].filter(Boolean).join(' · ')}
+                      {e.kind === 'silver'
+                        ? // Pure weight = gross × touch ÷ 100
+                          `${t('silver.pureWeight')}: ${num(e.net_weight).toFixed(3)} × ${num(e.touch)}% = ${((num(e.net_weight) * num(e.touch)) / 100).toFixed(3)} g`
+                        : [e.category && t(`categories.${e.category}`), e.metal && t(`metals.${e.metal}`), e.description].filter(Boolean).join(' · ')}
                     </p>
                   </td>
                   <td className="tabular px-2 py-2 text-right">{num(e.weight).toFixed(3)}</td>
@@ -218,8 +281,27 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
               </div>
             ))}
           {/* Balance due is shown on wholesale bills only. */}
-          {invoice.invoiceType === 'wholesale' && (
+          {invoice.invoiceType === 'wholesale' && !invoice.silverBill && (
             <Row label={t('payment.balance')} value={formatMoney(balance)} strong={balance > 0} />
+          )}
+          {/* Silver bill: what is owed is pure silver — the bill's own balance. */}
+          {invoice.silverBill && (
+            <div className="mt-2 space-y-1 rounded-lg border border-gold-300 px-2 py-1.5 dark:border-gold-800">
+              {/* For a parent bill this is its own balance with all child bills; a child bill shows the same group balance. */}
+              <Row label={t('billAccount.original')} value={formatGramsExact(invoice.silverBill.original_pure)} />
+              {invoice.parentInvoice && num(invoice.silverBill.taken_pure) > 0 && (
+                <Row label={t('childBill.takenThisBill')} value={`+ ${formatGramsExact(invoice.silverBill.taken_pure)}`} />
+              )}
+              <Row label={t('silver.pureReceived')} value={`− ${formatGramsExact(invoice.silverBill.pure_credit)}`} />
+              <Row
+                label={t('silver.pureOutstanding')}
+                value={formatGramsExact(invoice.silverBill.pure_outstanding)}
+                strong={num(invoice.silverBill.pure_outstanding) > 0}
+              />
+              {invoice.silverBill.amount_outstanding !== undefined && (
+                <Row label={t('billAccount.amountOutstanding')} value={formatMoney(invoice.silverBill.amount_outstanding)} strong={num(invoice.silverBill.amount_outstanding) > 0} />
+              )}
+            </div>
           )}
         </dl>
       </section>

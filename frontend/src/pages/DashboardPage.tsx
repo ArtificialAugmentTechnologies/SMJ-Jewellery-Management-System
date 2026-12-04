@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, BadgePercent, Boxes, Clock, Coins, Gem, IndianRupee, PackagePlus, Receipt, ShoppingBag, Truck, Users, Wallet } from 'lucide-react';
+import { ArrowRight, BadgePercent, Boxes, Clock, Coins, Gem, IndianRupee, PackagePlus, Receipt, Scale, ShoppingBag, Truck, Users, Wallet } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useMode } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { formatDateTime, formatInt, formatMoney, formatMonth, formatWeight, num, toDateInput } from '../lib/format';
 import { localName } from '../lib/transliterate';
+import { formatKg } from '../lib/silver';
 import type { GoldRate, InvoiceRow } from '../lib/types';
 import { Button, Card, CardHeader, DataTable, PageHeader, PageLoader, StatCard, cx } from '../components/ui';
 import { PaymentBadge } from '../components/badges';
@@ -25,6 +26,10 @@ interface Summary {
   monthlySales: { month: string; total: string; invoices: number | string }[];
   outstanding: string;
   active_parties: number;
+  /** Pure silver owed by shopkeepers / line members (grams), and physical silver given / received. */
+  silver_outstanding?: string;
+  silver_gross_given?: string;
+  silver_gross_received?: string;
   gst_count: number | string;
   gst_amount: string;
   gst_sales: string;
@@ -158,8 +163,20 @@ export default function DashboardPage() {
               action={t('dashboard.viewAll')}
             />
           )}
-          {/* Retail has one card fewer, so this one spans two columns to keep the grid even. */}
-          <div className={retail ? 'sm:col-span-2 [&>*]:h-full' : 'contents'}>
+          {/* Pure silver owed by shopkeepers / line members, with the physical silver given and received. */}
+          {!retail && (
+            <StatCard
+              label={t('silver.pureOutstanding')}
+              value={formatKg(d.silver_outstanding)}
+              sub={`${t('silver.physical')}: ${formatKg(d.silver_gross_given)} ↑ · ${formatKg(d.silver_gross_received)} ↓`}
+              icon={Scale}
+              tone={num(d.silver_outstanding) > 0 ? 'rose' : 'green'}
+              to="/reports?report=silver-balance"
+              action={t('dashboard.viewAll')}
+            />
+          )}
+          {/* Spans the leftover columns so the card grid stays even in both modes. */}
+          <div className={retail ? 'sm:col-span-2 [&>*]:h-full' : 'sm:col-span-2 xl:col-span-4 [&>*]:h-full'}>
             <StatCard
               label={t('nav.billing')}
               value={formatInt(retail ? d.retail_count : d.wholesale_count)}

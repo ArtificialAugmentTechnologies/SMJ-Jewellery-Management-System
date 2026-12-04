@@ -18,7 +18,9 @@ import { useI18n } from '../../i18n';
 import { useAuth, useRate, useToast } from '../../context/AppProviders';
 import { api, ApiError } from '../../lib/api';
 import { calcExchange, calcLine, discountPaise, mgToNumber, paiseToNumber, paiseToString, toPaise, type DiscountMode } from '../../lib/money';
-import { formatMoney, formatPercent, formatWeight } from '../../lib/format';
+import { formatMoney, formatPercent, formatWeight, num } from '../../lib/format';
+import { useAsync } from '../../lib/hooks';
+import { formatGrams, formatGramsExact, formatKg, pureFromCash, pureFromGross, pureToGrams } from '../../lib/silver';
 import { downloadInvoicePdf } from '../../lib/exporters';
 import {
   CATEGORIES,
@@ -35,6 +37,7 @@ import {
   byWeight,
   type GstType,
   type Product,
+  type SilverSummary,
 } from '../../lib/types';
 import { Alert, Button, Card, CardHeader, Input, Select, Textarea, UnitToggle, cx } from '../ui';
 import InvoiceView from './InvoiceView';
@@ -94,6 +97,8 @@ interface DraftItem {
   /** What the user typed: a percentage (default) or a rupee amount, per `discount_mode`. */
   discount: string;
   discount_mode: DiscountMode;
+  /** Silver bills (shopkeeper / line member): purity % of the line; pure = weight × qty × touch ÷ 100. */
+  touch: string;
   available?: number;
   /** Grams in stock, for a product sold by weight. */
   availableGrams?: number;
@@ -166,6 +171,8 @@ type PayMode = 'full' | 'partial';
 /** One part of the payment, e.g. ₹5,000 cash + ₹6,200 UPI/GPay. */
 interface DraftExchange {
   key: number;
+  /** item = old jewellery (category, pick from stock); silver = pure silver given (gross × touch, at a rate). */
+  kind: 'item' | 'silver';
   category: Category | '';
   metal: Metal;
   /** Product picked from the shop's list (used for the name only; stock is not changed). */
@@ -206,6 +213,7 @@ const emptyItem = (category: Category | '' = ''): Omit<DraftItem, 'key' | 'categ
   making_charges: '0',
   discount: '',
   discount_mode: 'amount',
+  touch: '100',
 });
 
 let keySeq = 1;
@@ -224,6 +232,7 @@ const itemsFromInvoice = (inv: Invoice): DraftItem[] =>
     making_charges: String(Number(it.makingCharges)),
     discount: Number(it.discount) ? String(Number(it.discount)) : '',
     discount_mode: 'amount',
+    touch: it.touch ? String(Number(it.touch)) : '100',
   }));
 
 /** Local calendar date as YYYY-MM-DD (what a date input uses). */
@@ -248,8 +257,11 @@ function rememberedSellerGstin() {
   }
 }
 
+/** Payments actually taken (money moved to the silver account is worked out again on save). */
+const takenPayments = (inv: Invoice) => inv.payments.filter((p) => p.paymentMethod !== 'silver_account');
+
 function payModeOf(inv: Invoice): PayMode {
-  const paid = Number(inv.amountPaid);
+  const paid = takenPayments(inv).reduce((a, p) => a + Number(p.amount), 0);
   if (paid > 0 && paid >= Number(inv.grandTotal)) return 'full';
   return 'partial'; // also covers a bill with nothing paid yet
 }
@@ -325,10 +337,10 @@ export default function BillingFlow({
   const [customerGstin, setCustomerGstin] = useState(() => editInvoice?.customerGstin ?? '');
   const [payMode, setPayMode] = useState<PayMode>(() => (editInvoice ? payModeOf(editInvoice) : 'full'));
   const [splits, setSplits] = useState<PaySplit[]>(() =>
-    editInvoice && editInvoice.payments.length
+    editInvoice && takenPayments(editInvoice).length
       ? // Oldest first, so the bill reads in the order the money came in.
         // On a fully paid bill the last amount is left empty so it keeps following the total.
-        [...editInvoice.payments].reverse().map((p, i, all) => ({
+        [...takenPayments(editInvoice)].reverse().map((p, i, all) => ({
           key: keySeq++,
           method: p.paymentMethod,
           amount: payModeOf(editInvoice) === 'full' && i === all.length - 1 ? '' : String(Number(p.amount)),
@@ -346,6 +358,7 @@ export default function BillingFlow({
   const [exchanges, setExchanges] = useState<DraftExchange[]>(() =>
     (editInvoice?.exchangeItems ?? []).map((e) => ({
       key: keySeq++,
+      kind: e.kind ?? 'item',
       category: e.category ?? '',
       metal: e.metal ?? 'silver',
       product_id: e.product_id ?? null,
@@ -362,10 +375,25 @@ export default function BillingFlow({
   );
   const updateExchange = (key: number, patch: Partial<DraftExchange>) =>
     setExchanges((list) => list.map((e) => (e.key === key ? { ...e, ...patch } : e)));
-  const addExchange = () =>
+  /** Opens a new exchange line: an old item, or pure silver (valued at today's silver rate, editable). */
+  const addExchange = (kind: DraftExchange['kind'] = 'item') =>
     setExchanges((list) => [
       ...list,
-      { key: keySeq++, category: '', metal: 'silver', product_id: null, item_name: '', description: '', weight: '', less_weight: '', touch: '', rate: '', saved: false, tried: false },
+      {
+        key: keySeq++,
+        kind,
+        category: '',
+        metal: 'silver',
+        product_id: null,
+        item_name: '',
+        description: '',
+        weight: '',
+        less_weight: '',
+        touch: '',
+        rate: kind === 'silver' && rate && Number(rate.silverRatePerGram) > 0 ? String(Number(rate.silverRatePerGram)) : '',
+        saved: false,
+        tried: false,
+      },
     ]);
   const removeExchange = (key: number) => setExchanges((list) => list.filter((e) => e.key !== key));
   // Shop products per category for the old item's "Pick from stock" list (loaded once per category).
@@ -381,7 +409,8 @@ export default function BillingFlow({
     }
   }, [exchanges, exchangeStock]);
   /** Name printed for an old item: the picked product, else the category. */
-  const exchangeName = (e: DraftExchange) => e.item_name.trim() || (e.category ? t(`categories.${e.category}`) : '');
+  const exchangeName = (e: DraftExchange) =>
+    e.kind === 'silver' ? t('exchange.pureSilver') : e.item_name.trim() || (e.category ? t(`categories.${e.category}`) : '');
   const exchangeCalcs = useMemo(() => exchanges.map((e) => calcExchange(e)), [exchanges]);
   // Only saved old items count towards the bill.
   const exchangeTotal = exchangeCalcs.reduce((a, c, i) => (exchanges[i].saved ? a + c.amount : a), 0n);
@@ -415,7 +444,7 @@ export default function BillingFlow({
   const exchangeErrors: Record<number, Record<string, string>> = {};
   exchanges.forEach((e, i) => {
     const errs: Record<string, string> = {};
-    if (!e.category) errs.category = t('items.selectCategory');
+    if (e.kind === 'item' && !e.category) errs.category = t('items.selectCategory');
     if (!(Number(e.weight) > 0)) errs.weight = t('items.invalidWeight');
     else if (exchangeCalcs[i].netWeightMg <= 0n) errs.less_weight = t('exchange.lessTooHigh');
     if (!(Number(e.touch) > 0 && Number(e.touch) <= 100)) errs.touch = t('exchange.touchInvalid');
@@ -469,7 +498,39 @@ export default function BillingFlow({
     if (!optional && splitPaise[i] <= 0n) splitErrors[s.key] = t('payment.amountRequired');
   });
   const shortBy = totals.grandTotal - splitSum;
-  const payError = Object.values(splitErrors)[0]
+  // Silver bill (shopkeeper / line member, silver lines): the bill opens its own pure-silver balance.
+  //   original = Σ line weight × qty × touch ÷ 100
+  //   less pure silver given in exchange (gross × touch ÷ 100) and money paid now (amount ÷ the bill's rate)
+  // The server works out exactly the same on save; the rupees left unpaid are carried on that balance.
+  const toSilverAccount = type === 'wholesale' && (owner.partyType === 'shopkeeper' || owner.partyType === 'line_member');
+  const silverRate = rate?.silverRatePerGram ?? '0';
+  const silverBill = toSilverAccount && !editing && items.length > 0 && items.every((it) => it.metal === 'silver');
+  const linePureUnits = items.map((it, i) =>
+    silverBill ? pureFromGross(String(mgToNumber(lineCalcs[i].weightMg)), it.touch || '100') : 0n,
+  );
+  const linePure = linePureUnits.map(pureToGrams);
+  const billPureUnits = linePureUnits.reduce((a, b) => a + b, 0n);
+  const exchangePureUnits = silverBill
+    ? exchanges.reduce((a, e) => (e.saved && e.kind === 'silver' ? a + pureFromGross(e.weight, e.touch) : a), 0n)
+    : 0n;
+  const paidPureUnits = silverBill ? splitPaise.reduce((a, p) => (p > 0n ? a + pureFromCash(paiseToString(p), silverRate) : a), 0n) : 0n;
+  const billOutstandingUnits = billPureUnits - exchangePureUnits - paidPureUnits;
+  const silverBillError = silverBill && billOutstandingUnits < -10n ? t('billSilver.exceeds') : null;
+  // The rupees not paid now are carried on the bill's pure balance (shown on the bill as such).
+  const balanceToSilver = silverBill && shortBy > 0n ? shortBy : 0n;
+  // On a silver bill any amount paid now is optional (there is no "full payment" in rupees).
+  useEffect(() => {
+    if (silverBill && payMode !== 'partial') setPayMode('partial');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [silverBill]);
+  const { data: silverAccount } = useAsync(
+    () =>
+      toSilverAccount && !editing
+        ? api.get<{ data: { summary: SilverSummary } }>(`/wholesale/parties/${owner.id}/silver`).then((r) => r.data.summary)
+        : Promise.resolve(null),
+    [toSilverAccount, owner.id, editing],
+  );
+  const payError =Object.values(splitErrors)[0]
     ?? (splitSum > totals.grandTotal
       ? t('payment.exceeds')
       : payMode === 'full' && shortBy > 0n
@@ -526,6 +587,7 @@ export default function BillingFlow({
     const e: Record<string, string> = {};
     if (!form.category) e.category = t('items.selectCategory');
     if (!(Number(form.weight) > 0)) e.weight = t('items.invalidWeight');
+    if (toSilverAccount && form.metal === 'silver' && !(Number(form.touch) > 0 && Number(form.touch) <= 100)) e.touch = t('exchange.touchInvalid');
     if (!(Number(form.quantity) >= 1) || !Number.isInteger(Number(form.quantity))) e.quantity = t('items.invalidQuantity');
     if (pctTooHigh(form.discount, form.discount_mode)) e.discount = t('items.percentTooHigh');
     else if (formCalc.total < 0n) e.discount = t('items.discountTooHigh');
@@ -599,6 +661,7 @@ export default function BillingFlow({
       exchangeAmount: String(paiseToNumber(totals.exchange)),
       exchangeItems: exchanges.map((e, i) => ({
         item_name: exchangeName(e) || t('exchange.oldItem'),
+        kind: e.kind,
         category: e.category || null,
         metal: e.metal,
         product_id: e.product_id,
@@ -611,9 +674,17 @@ export default function BillingFlow({
         amount: String(paiseToNumber(exchangeCalcs[i].amount)),
       })).filter((_, i) => exchanges[i].saved),
       gstAmount: String(paiseToNumber(totals.gst)),
+      // Silver bill preview: its pure balance once saved.
+      silverBill: silverBill
+        ? {
+            original_pure: String(pureToGrams(billPureUnits)),
+            pure_credit: String(pureToGrams(billPureUnits - billOutstandingUnits)),
+            pure_outstanding: String(pureToGrams(billOutstandingUnits)),
+          }
+        : null,
       grandTotal: String(paiseToNumber(totals.grandTotal)),
-      amountPaid: String(paiseToNumber(paidPaise)),
-      paymentStatus: paidPaise >= totals.grandTotal ? 'paid' : paidPaise > 0n ? 'partial' : 'unpaid',
+      amountPaid: String(paiseToNumber(paidPaise + balanceToSilver)),
+      paymentStatus: paidPaise + balanceToSilver >= totals.grandTotal ? 'paid' : paidPaise > 0n ? 'partial' : 'unpaid',
       notes: notes || null,
       createdByName: null,
       customer:
@@ -638,6 +709,8 @@ export default function BillingFlow({
         makingCharges: String(paiseToNumber(lineCalcs[i].making)),
         discount: String(paiseToNumber(lineCalcs[i].discount)),
         totalAmount: String(paiseToNumber(lineCalcs[i].total)),
+        touch: silverBill ? it.touch || '100' : null,
+        pureWeight: silverBill ? String(linePure[i]) : null,
       })),
       // The payment lines being entered, so the preview shows e.g. Cash ₹1,000 + GPay ₹520.
       payments: splits
@@ -649,10 +722,25 @@ export default function BillingFlow({
           paymentReference: (s.method !== 'cash' && s.reference.trim()) || null,
           receivedByName: null,
         }))
-        .filter((p) => Number(p.amount) > 0),
+        .filter((p) => Number(p.amount) > 0)
+        // The unpaid balance, shown as moved to the silver account (as the saved bill will show it).
+        .concat(
+          balanceToSilver > 0n
+            ? [
+                {
+                  id: splits.length + 1,
+                  amount: String(paiseToNumber(balanceToSilver)),
+                  paymentMethod: 'silver_account' as const,
+                  paymentDate: new Date().toISOString(),
+                  paymentReference: t('billSilver.carried'),
+                  receivedByName: null,
+                },
+              ]
+            : [],
+        ),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [items, totals, rate, notes, billDate, paidPaise, splits, splitPaise, gstType, sellerGstinValue, customerGstinValue, exchanges, exchangeCalcs, owner, type, editing],
+    [items, totals, rate, notes, billDate, paidPaise, balanceToSilver, silverBill, linePure, billPureUnits, billOutstandingUnits, splits, splitPaise, gstType, sellerGstinValue, customerGstinValue, exchanges, exchangeCalcs, owner, type, editing],
   );
 
   async function save() {
@@ -671,6 +759,7 @@ export default function BillingFlow({
           quantity: Number(it.quantity),
           making_charges: it.making_charges || '0',
           discount: paiseToString(lineCalcs[i].discount),
+          ...(silverBill ? { touch: it.touch || '100' } : {}),
         })),
         overall_discount: paiseToString(totals.overall),
         gst_rate: gstType !== 'none' ? GST_RATE : '0',
@@ -680,7 +769,9 @@ export default function BillingFlow({
         notes: notes || null,
         invoice_date: billDateIso(billDate, editing?.invoiceDate),
         exchange_items: exchanges.map((e) => ({
-          item_name: exchangeName(e),
+          kind: e.kind,
+          // Stored in English so the saved bill reads the same in every language.
+          item_name: e.kind === 'silver' ? 'Pure silver' : exchangeName(e),
           category: e.category || null,
           metal: e.metal,
           product_id: e.product_id,
@@ -881,6 +972,26 @@ export default function BillingFlow({
                 error={formErrors.weight}
                 hint={form.availableGrams !== undefined ? t('items.gramsAvailable', { grams: form.availableGrams.toFixed(3) }) : undefined}
               />
+              {/* Shopkeeper / line member: purity of the line, for the bill's pure-silver balance. */}
+              {toSilverAccount && form.metal === 'silver' && (
+                <Input
+                  label={t('silver.touch')}
+                  type="number"
+                  inputMode="decimal"
+                  min="0"
+                  max="100"
+                  step="0.01"
+                  suffix="%"
+                  value={form.touch}
+                  onChange={(e) => setField('touch', e.target.value)}
+                  error={formErrors.touch}
+                  hint={
+                    Number(form.weight) > 0 && Number(form.touch) > 0
+                      ? `${t('silver.pureWeight')}: ${formatGrams(pureToGrams(pureFromGross(String(Number(form.weight) * Number(form.quantity || 1)), form.touch)))}`
+                      : undefined
+                  }
+                />
+              )}
               <Input
                 label={t('items.quantity')}
                 required
@@ -970,6 +1081,7 @@ export default function BillingFlow({
                       <p className="truncate text-sm font-medium text-ink">{it.product_name}</p>
                       <p className="tabular text-xs text-muted">
                         {t(`metals.${it.metal}`)} · {Number(it.weight).toFixed(3)} g × {it.quantity}
+                        {silverBill && ` · ${Number(it.touch || 100)}% = ${formatGrams(linePure[i])} ${t('silver.pure')}`}
                       </p>
                     </div>
                     <span className="tabular text-sm font-semibold text-ink">{formatMoney(paiseToNumber(lineCalcs[i].total))}</span>
@@ -1120,7 +1232,10 @@ export default function BillingFlow({
 
           {/* Old items the customer hands in; their value is taken off the new bill. */}
           <Card>
-            <CardHeader title={t('exchange.title')} subtitle={t('exchange.subtitle')} />
+            <CardHeader
+              title={t(type === 'wholesale' ? 'exchange.silverTitle' : 'exchange.title')}
+              subtitle={t(type === 'wholesale' ? 'exchange.silverSubtitle' : 'exchange.subtitle')}
+            />
             <div className="space-y-3">
               {exchanges.map((e, i) => {
                 const calc = exchangeCalcs[i];
@@ -1136,7 +1251,10 @@ export default function BillingFlow({
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-medium text-ink">{exchangeName(e)}</p>
                         <p className="tabular text-xs text-muted">
-                          {t(`metals.${e.metal}`)} · {mgToNumber(calc.netWeightMg).toFixed(3)} g × {Number(e.touch)}% × {formatMoney(Number(e.rate))}
+                          {e.kind === 'silver'
+                            ? // gross × touch = pure, × rate = value
+                              `${formatGrams(e.weight)} × ${Number(e.touch)}% = ${formatGrams(pureToGrams(pureFromGross(e.weight, e.touch)))} × ${formatMoney(Number(e.rate))}/g`
+                            : `${t(`metals.${e.metal}`)} · ${mgToNumber(calc.netWeightMg).toFixed(3)} g × ${Number(e.touch)}% × ${formatMoney(Number(e.rate))}`}
                         </p>
                       </div>
                       <span className="tabular text-sm font-semibold text-ink">− {formatMoney(paiseToNumber(calc.amount))}</span>
@@ -1157,6 +1275,88 @@ export default function BillingFlow({
                         >
                           <Trash2 className="h-4 w-4" />
                         </button>
+                      </div>
+                    </div>
+                  );
+                }
+
+                // Pure silver given in exchange: gross × touch ÷ 100 = pure; pure × rate = value off the bill.
+                if (e.kind === 'silver') {
+                  const pureG = pureToGrams(pureFromGross(e.weight, e.touch));
+                  return (
+                    <div key={e.key} className="space-y-3 rounded-xl border border-line p-3">
+                      <div className="flex items-center justify-between">
+                        <p className="text-sm font-semibold text-ink">{t('exchange.pureSilver')}</p>
+                        <button
+                          type="button"
+                          onClick={() => removeExchange(e.key)}
+                          className="rounded-lg p-2 text-muted hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-900/30"
+                          aria-label={t('common.remove')}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-3">
+                        <Input
+                          label={t('silver.grossWeight')}
+                          type="number"
+                          inputMode="decimal"
+                          min="0"
+                          step="0.001"
+                          suffix="g"
+                          value={e.weight}
+                          onChange={(ev) => updateExchange(e.key, { weight: ev.target.value })}
+                          error={err('weight')}
+                        />
+                        <Input
+                          label={t('silver.touch')}
+                          type="number"
+                          inputMode="decimal"
+                          min="0"
+                          max="100"
+                          step="0.01"
+                          suffix="%"
+                          value={e.touch}
+                          onChange={(ev) => updateExchange(e.key, { touch: ev.target.value })}
+                          error={err('touch')}
+                        />
+                        <Input
+                          label={t('silver.rate')}
+                          type="number"
+                          inputMode="decimal"
+                          min="0"
+                          step="0.01"
+                          value={e.rate}
+                          onChange={(ev) => updateExchange(e.key, { rate: ev.target.value })}
+                          error={err('rate')}
+                        />
+                      </div>
+                      <div className="tabular space-y-1 rounded-lg bg-surface-2/70 px-3 py-2.5 text-sm">
+                        <div className="flex justify-between gap-3">
+                          <span className="text-muted">{t('silver.physicalWeight')}</span>
+                          <span className="text-ink">{e.weight ? `${formatGrams(e.weight)} (${formatKg(e.weight)})` : '—'}</span>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <span className="text-muted">{t('silver.working')}</span>
+                          <span className="text-ink">{e.weight && e.touch ? `${formatGrams(e.weight)} × ${Number(e.touch)} ÷ 100` : '—'}</span>
+                        </div>
+                        <div className="flex justify-between gap-3 font-medium">
+                          <span className="text-ink">{t('silver.pureWeight')}</span>
+                          <span className="text-ink">{`${formatGrams(pureG)} · ${formatKg(pureG)}`}</span>
+                        </div>
+                        <div className="flex justify-between gap-3">
+                          <span className="text-muted">{t('silver.working')}</span>
+                          <span className="text-ink">{pureG > 0 && e.rate ? `${formatGrams(pureG)} × ${formatMoney(Number(e.rate))}/g` : '—'}</span>
+                        </div>
+                        <div className="flex justify-between gap-3 border-t border-line pt-1 font-semibold">
+                          <span className="text-ink">{t('exchange.valueOff')}</span>
+                          <span className="text-gold-700 dark:text-gold-300">{calc.amount > 0n ? formatMoney(paiseToNumber(calc.amount)) : '—'}</span>
+                        </div>
+                      </div>
+                      <div className="flex justify-end">
+                        <Button icon={Check} onClick={() => saveExchange(e.key)}>
+                          {t('common.save')}
+                        </Button>
                       </div>
                     </div>
                   );
@@ -1311,9 +1511,16 @@ export default function BillingFlow({
                 );
               })}
 
-              <Button variant="outline" icon={Plus} onClick={addExchange}>
-                {t('exchange.add')}
-              </Button>
+              {/* Retail takes old items in exchange; wholesale customers pay part of a bill in pure silver. */}
+              {type === 'wholesale' ? (
+                <Button variant="outline" icon={Plus} onClick={() => addExchange('silver')}>
+                  {t('exchange.addSilver')}
+                </Button>
+              ) : (
+                <Button variant="outline" icon={Plus} onClick={() => addExchange('item')}>
+                  {t('exchange.add')}
+                </Button>
+              )}
 
               {totals.exchange > 0n && (
                 <div className="tabular space-y-1 rounded-lg bg-surface-2/70 px-3 py-2 text-sm">
@@ -1338,7 +1545,8 @@ export default function BillingFlow({
           <Card>
             <CardHeader title={t('payment.title')} />
             <div className="grid gap-3">
-              <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label={t('payment.status')}>
+              {/* Silver bills take whatever is paid now (optional); the rest stays on the bill's pure balance. */}
+              <div className={cx('grid grid-cols-2 gap-2', silverBill && 'hidden')} role="radiogroup" aria-label={t('payment.status')}>
                 {(['full', 'partial'] as PayMode[]).map((m) => (
                   <button
                     key={m}
@@ -1429,6 +1637,40 @@ export default function BillingFlow({
                   )}
                 </div>
                 {payError && <p className="text-sm text-rose-600">{payError}</p>}
+                {/*
+                  Silver bill, kept simple for the counter: one short list in grams only.
+                  Previous Balance + Current bill − silver given − paid now = Current balance.
+                */}
+                {silverBill &&
+                  (() => {
+                    const prev = silverAccount ? num(silverAccount.pure_outstanding) : 0;
+                    const current = prev + pureToGrams(billOutstandingUnits);
+                    const line = (label: string, value: string, cls = 'text-ink') => (
+                      <div className="flex items-baseline justify-between gap-3 py-1.5">
+                        <span className="text-muted">{label}</span>
+                        <span className={`tabular font-medium ${cls}`}>{value}</span>
+                      </div>
+                    );
+                    return (
+                      <div className="rounded-xl border-2 border-gold-300 bg-gold-50/60 px-4 py-3 text-base dark:border-gold-800 dark:bg-gold-900/20">
+                        <p className="mb-1 text-lg font-semibold text-ink">{t('billSilver.title')}</p>
+                        <div className="divide-y divide-line">
+                          {silverAccount && line(t('billSilver.previousBalance'), formatGramsExact(prev), prev > 0 ? 'text-red-600 dark:text-red-400' : 'text-ink')}
+                          {line(t('billSilver.thisBill'), `+ ${formatGramsExact(pureToGrams(billPureUnits))}`)}
+                          {exchangePureUnits > 0n && line(t('billSilver.exchangePure'), `− ${formatGramsExact(pureToGrams(exchangePureUnits))}`, 'text-emerald-700 dark:text-emerald-400')}
+                          {paidPureUnits > 0n &&
+                            line(`${t('billSilver.paidNow')} (${formatMoney(paiseToNumber(splitSum))})`, `− ${formatGramsExact(pureToGrams(paidPureUnits))}`, 'text-emerald-700 dark:text-emerald-400')}
+                        </div>
+                        <div className="mt-2 flex items-baseline justify-between gap-3 rounded-lg bg-surface px-3 py-2.5">
+                          <span className="text-lg font-semibold text-ink">{t('billSilver.currentBalance')}</span>
+                          <span className={`tabular text-2xl font-bold ${current > 0 ? 'text-red-600 dark:text-red-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                            {formatGramsExact(current)}
+                          </span>
+                        </div>
+                        {silverBillError && <p className="mt-2 text-sm text-rose-600">{silverBillError}</p>}
+                      </div>
+                    );
+                  })()}
               </div>
               <Textarea label={t('common.notes')} value={notes} onChange={(e) => setNotes(e.target.value)} maxLength={1000} />
             </div>
@@ -1436,7 +1678,7 @@ export default function BillingFlow({
               <Button variant="outline" icon={ArrowLeft} onClick={() => setStep(1)}>
                 {t('common.back')}
               </Button>
-              <Button onClick={() => setStep(3)} disabled={!!overallError || !!payError || !!gstError || !!exchangeError}>
+              <Button onClick={() => setStep(3)} disabled={!!overallError || !!payError || !!gstError || !!exchangeError || !!silverBillError}>
                 {t('common.next')} <ArrowRight className="h-4 w-4" />
               </Button>
             </div>
@@ -1454,7 +1696,7 @@ export default function BillingFlow({
             <Button variant="outline" icon={ArrowLeft} onClick={() => setStep(2)}>
               {t('common.back')}
             </Button>
-            <Button icon={Save} onClick={save} loading={saving} disabled={!rate || !!overallError || !!payError || !!gstError || !!exchangeError || items.length === 0}>
+            <Button icon={Save} onClick={save} loading={saving} disabled={!rate || !!overallError || !!payError || !!gstError || !!exchangeError || !!silverBillError || items.length === 0}>
               {saving ? t('retail.savingInvoice') : editing ? t('retail.saveChanges') : t('retail.saveInvoice')}
             </Button>
             <Button variant="ghost" icon={Printer} disabled title={t('retail.saveInvoice')}>

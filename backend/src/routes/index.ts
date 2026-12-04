@@ -15,6 +15,7 @@ import * as distributions from '../controllers/distributionController.js';
 import * as invoicesCtl from '../controllers/invoiceController.js';
 import * as reports from '../controllers/reportController.js';
 import * as settings from '../controllers/settingsController.js';
+import * as silver from '../controllers/silverController.js';
 
 export function buildRouter({ loginRateLimit = true } = {}) {
   const r = Router();
@@ -51,6 +52,7 @@ export function buildRouter({ loginRateLimit = true } = {}) {
   r.get('/dashboard', dashboard.summary);
 
   r.get('/gold-rates/current', rates.currentRate);
+  r.get('/gold-rates/on', silver.rateOnDate);
   r.get('/gold-rates', rates.rateHistory);
   r.post('/gold-rates', requireAdmin, rates.createRate);
 
@@ -78,6 +80,19 @@ export function buildRouter({ loginRateLimit = true } = {}) {
   r.get('/wholesale/parties/:id', parties.getParty);
   r.post('/wholesale/parties', requireAdmin, parties.createParty);
   r.patch('/wholesale/parties/:id', requireAdmin, parties.updateParty);
+  // Pure-silver account, final settlement (Nil bill) and receipts
+  r.get('/wholesale/parties/:id/silver', silver.getSilverAccount);
+  r.post('/wholesale/parties/:id/silver', silver.addSilver);
+  r.get('/wholesale/parties/:id/settlement', silver.getSettlementCheck);
+  r.post('/wholesale/parties/:id/settlement', requireAdmin, silver.createSettlement);
+  r.get('/wholesale/parties/:id/settlements', silver.listSettlements);
+  r.get('/wholesale/settlements/:id', silver.getSettlement);
+  // Silver bills: the original bill with its own ledger, payments / returns / adjustments and receipts
+  r.get('/wholesale/parties/:id/bills', silver.listPartyBills);
+  r.get('/wholesale/bills/:id', silver.getBillAccount);
+  r.post('/wholesale/bills/:id/entries', silver.addBillEntry);
+  r.post('/wholesale/bills/:id/children', invoicesCtl.createChild);
+  r.get('/wholesale/receipts/:id', silver.getReceipt);
 
   r.get('/wholesale/distributions', distributions.listDistributions);
   r.get('/wholesale/distributions/:id', distributions.getDistribution);

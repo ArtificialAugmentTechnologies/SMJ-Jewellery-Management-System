@@ -34,7 +34,13 @@ export async function summary(req: Request, res: Response) {
         (SELECT count(*) FROM invoices WHERE gst_amount > 0 ${onlyType})                   AS gst_count,
         (SELECT COALESCE(sum(gst_amount), 0) FROM invoices WHERE gst_amount > 0 ${onlyType}) AS gst_amount,
         (SELECT COALESCE(sum(grand_total), 0) FROM invoices WHERE gst_amount > 0 ${onlyType}) AS gst_sales,
-        (SELECT count(*) FROM wholesale_parties WHERE is_active)                           AS active_parties
+        (SELECT count(*) FROM wholesale_parties WHERE is_active)                           AS active_parties,
+        -- Pure silver still owed by shopkeepers / line members, and the physical weight given out.
+        (SELECT COALESCE(sum(CASE WHEN entry_type IN ('purchase', 'issue', 'bill', 'adjust_add') THEN pure_weight ELSE -pure_weight END), 0)
+           FROM silver_ledger)                                                              AS silver_outstanding,
+        (SELECT COALESCE(sum(gross_weight) FILTER (WHERE entry_type IN ('purchase', 'issue', 'bill', 'adjust_add')), 0) FROM silver_ledger) AS silver_gross_given,
+        (SELECT COALESCE(sum(gross_weight) FILTER (WHERE entry_type IN ('return', 'product_return')), 0) FROM silver_ledger) AS silver_gross_received,
+        (SELECT count(DISTINCT party_id) FROM silver_ledger)                               AS silver_accounts
     `),
     db.execute(sql`
       SELECT i.id, i.invoice_number, i.invoice_type, i.invoice_date, i.grand_total, i.payment_status,

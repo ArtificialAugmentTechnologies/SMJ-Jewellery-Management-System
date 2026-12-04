@@ -1,5 +1,5 @@
 /**
- * Verifies the connected database: all 12 tables, their foreign keys,
+ * Verifies the connected database: all 14 tables, their foreign keys,
  * key constraints, and a rolled-back write test.
  *
  *   npm run db:verify
@@ -15,12 +15,14 @@ export const EXPECTED_TABLES = [
   'invoices',
   'payments',
   'products',
+  'silver_ledger',
   'stock_movements',
   'store_settings',
   'users',
   'wholesale_distribution_items',
   'wholesale_distributions',
   'wholesale_parties',
+  'wholesale_settlements',
 ];
 
 /** table.column -> referenced table */

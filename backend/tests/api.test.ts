@@ -62,15 +62,16 @@ after(async () => {
 });
 
 describe('Database', () => {
-  it('has exactly the 12 application tables in public schema', async () => {
+  it('has exactly the 14 application tables in public schema', async () => {
     const rows = await query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name`,
     );
     assert.deepEqual(
       rows.map((r) => r.table_name),
       [
-        'customers', 'gold_rates', 'invoice_items', 'invoices', 'payments', 'products',
+        'customers', 'gold_rates', 'invoice_items', 'invoices', 'payments', 'products', 'silver_ledger',
         'stock_movements', 'store_settings', 'users', 'wholesale_distribution_items', 'wholesale_distributions', 'wholesale_parties',
+        'wholesale_settlements',
       ],
     );
   });
@@ -584,8 +585,10 @@ describe('Wholesale workflow', () => {
     // 2.5 x 7200 x 10 = 180000 + 2000
     assert.equal(r.body.data.grandTotal, '182000.00');
     assert.equal(r.body.data.party.name, 'Ganesh Jewel Shop');
+    // Gold items: an ordinary rupee bill (only all-silver bills are carried in pure silver).
     const shop = await api('GET', `/wholesale/parties/${shopkeeperId}`);
     assert.equal(shop.body.data.stats.outstanding, '132000.00');
+    assert.equal(r.body.data.silverBill, null);
     const retailForParty = await api('POST', '/invoices/retail', { party_id: shopkeeperId, items: [] });
     assert.equal(retailForParty.status, 400);
   });
@@ -758,5 +761,402 @@ describe('Products sold by weight', () => {
     assert.ok(list.body.data.some((x: { id: number }) => x.id === looseId));
     const lock = await api('PATCH', `/products/${looseId}`, { stock_unit: 'piece' });
     assert.equal(lock.status, 409);
+  });
+});
+
+describe('Wholesale silver accounts (shopkeeper and line member)', () => {
+  let shopId = 0;
+  let lineId = 0;
+  let kolusuId = 0;
+  const pureOf = async (id: number) => (await api('GET', `/wholesale/parties/${id}/silver`)).body.data.summary;
+
+  before(async () => {
+    const s = await api('POST', '/wholesale/parties', { name: 'Gowtham Shop', mobile_number: '9345678901', party_type: 'shopkeeper' });
+    assert.equal(s.status, 201, JSON.stringify(s.body));
+    shopId = s.body.data.id;
+    const l = await api('POST', '/wholesale/parties', { name: 'Ravi Line', mobile_number: '9345678902', party_type: 'line_member' });
+    assert.equal(l.status, 201, JSON.stringify(l.body));
+    lineId = l.body.data.id;
+    const p = await api('POST', '/stock/inward', { product_name: 'Kolusu Test', category: 'Anklet', metal: 'silver', weight: '15', quantity: 60, purchase_price: '2700' });
+    assert.equal(p.status, 201, JSON.stringify(p.body));
+    kolusuId = p.body.data.product.id;
+  });
+
+  it('shopkeeper: 4 kg taken, Rs 50,000 at Rs 178.57/g and 2 kg at 85% touch leave 2.020 kg pure outstanding', async () => {
+    const given = await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'purchase', gross_weight: '4000', touch: '100' });
+    assert.equal(given.status, 201, JSON.stringify(given.body));
+    assert.equal(given.body.data.summary.pure_outstanding, '4000.0000');
+
+    const cash = await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'cash', amount: '50000', silver_rate: '178.57', client_ref: 'shop-cash-1' }, staffToken);
+    assert.equal(cash.status, 201, JSON.stringify(cash.body));
+    assert.equal(cash.body.data.entry.pureWeight, '280.0022');
+    assert.equal(Number(cash.body.data.entry.silverRate), 178.57); // the rate used is kept
+    assert.equal(cash.body.data.summary.pure_outstanding, '3719.9978');
+
+    // The same request again (double click / retry) is not counted twice.
+    const again = await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'cash', amount: '50000', silver_rate: '178.57', client_ref: 'shop-cash-1' }, staffToken);
+    assert.equal(again.status, 200);
+    assert.equal(again.body.data.duplicate, true);
+    assert.equal(again.body.data.summary.pure_outstanding, '3719.9978');
+
+    const ret = await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'return', gross_weight: '2000', touch: '85' }, staffToken);
+    assert.equal(ret.status, 201);
+    assert.equal(ret.body.data.entry.pureWeight, '1700.0000');
+    assert.equal(ret.body.data.entry.grossWeight, '2000.000'); // physical and pure weight are kept apart
+    const s = ret.body.data.summary;
+    assert.equal(s.pure_outstanding, '2019.9978'); // 2.020 kg
+    assert.equal(s.gross_given, '4000.000');
+    assert.equal(s.gross_received, '2000.000');
+
+    const ledger = (await api('GET', `/wholesale/parties/${shopId}/silver`)).body.data.entries;
+    assert.equal(ledger.length, 3);
+    assert.equal(ledger[2].working, '2000.000 g × 85% ÷ 100 = 1700.0000 g');
+    assert.equal(ledger[2].balance_after, '2019.9978');
+  });
+
+  it('refuses credits beyond the balance, bad touch or rate, and silver given by staff', async () => {
+    const over = await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'return', gross_weight: '5000', touch: '85' });
+    assert.equal(over.status, 400);
+    assert.equal(over.body.error.code, 'exceeds_outstanding');
+    assert.equal((await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'return', gross_weight: '10', touch: '101' })).status, 400);
+    assert.equal((await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'cash', amount: '100', silver_rate: '0' })).status, 400);
+    assert.equal((await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'purchase', gross_weight: '10', touch: '90' }, staffToken)).status, 403);
+    assert.equal((await pureOf(shopId)).pure_outstanding, '2019.9978');
+  });
+
+  it('shopkeeper settles only when nothing is outstanding, and gets a Nil bill', async () => {
+    let check = (await api('GET', `/wholesale/parties/${shopId}/settlement`)).body.data;
+    assert.equal(check.canSettle, false);
+    assert.equal(check.checks.find((c: Json) => c.key === 'silver').ok, false);
+    assert.equal((await api('POST', `/wholesale/parties/${shopId}/settlement`, {})).status, 409);
+
+    // Rs 2,01,999.78 at Rs 100/g = 2019.9978 g clears it exactly.
+    const clear = await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'cash', amount: '201999.78', silver_rate: '100' });
+    assert.equal(clear.status, 201, JSON.stringify(clear.body));
+    assert.equal(clear.body.data.summary.pure_outstanding, '0.0000');
+
+    check = (await api('GET', `/wholesale/parties/${shopId}/settlement`)).body.data;
+    assert.equal(check.canSettle, true, JSON.stringify(check.checks));
+    const receipt = await api('POST', `/wholesale/parties/${shopId}/settlement`, { notes: 'All clear' });
+    assert.equal(receipt.status, 201, JSON.stringify(receipt.body));
+    assert.match(receipt.body.data.receipt_number, /^SMJ-S-\d{4}-\d{5}$/);
+    assert.equal(receipt.body.data.summary.silver.pure_outstanding, '0.0000');
+    // Nothing new since the receipt: a second Nil bill is refused.
+    assert.equal((await api('GET', `/wholesale/parties/${shopId}/settlement`)).body.data.canSettle, false);
+  });
+
+  it('line member: 50 Kolusu at 15 g and 85% touch, 30 sold, 20 returned to stock, then settled', async () => {
+    const issued = await api('POST', '/stock/outward', { party_id: lineId, items: [{ product_id: kolusuId, quantity: 50, touch: '85' }] });
+    assert.equal(issued.status, 201, JSON.stringify(issued.body));
+    const item = issued.body.data.items[0];
+    assert.equal(item.weight, '750.000'); // 50 x 15 g
+    assert.equal(item.pureWeight, '637.5000'); // 750 x 85%
+    assert.equal((await pureOf(lineId)).pure_outstanding, '637.5000');
+    let [p] = await query<{ quantity: number }>('SELECT quantity FROM products WHERE id = $1', [kolusuId]);
+    assert.equal(p.quantity, 10);
+
+    const settle = await api('POST', `/wholesale/distributions/${issued.body.data.id}/settle`, { items: [{ item_id: item.id, sold: 30, returned: 20 }] });
+    assert.equal(settle.status, 200, JSON.stringify(settle.body));
+    assert.equal(settle.body.data.status, 'closed');
+    [p] = await query('SELECT quantity FROM products WHERE id = $1', [kolusuId]);
+    assert.equal(p.quantity, 30); // exactly the 20 returned pieces went back
+    assert.equal((await pureOf(lineId)).pure_outstanding, '382.5000'); // 637.5 - 20 x 15 x 85%
+
+    // Returning more than is left is refused; stock is not added twice.
+    assert.equal((await api('POST', `/wholesale/distributions/${issued.body.data.id}/settle`, { items: [{ item_id: item.id, returned: 1 }] })).status, 400);
+    [p] = await query('SELECT quantity FROM products WHERE id = $1', [kolusuId]);
+    assert.equal(p.quantity, 30);
+
+    let check = (await api('GET', `/wholesale/parties/${lineId}/settlement`)).body.data;
+    assert.equal(check.canSettle, false);
+    assert.equal(check.checks.find((c: Json) => c.key === 'pieces').ok, true);
+    // 382.5 g x Rs 200 = Rs 76,500 for the 30 pieces sold.
+    await api('POST', `/wholesale/parties/${lineId}/silver`, { type: 'cash', amount: '76500', silver_rate: '200' });
+    check = (await api('GET', `/wholesale/parties/${lineId}/settlement`)).body.data;
+    assert.equal(check.canSettle, true, JSON.stringify(check.checks));
+    const receipt = await api('POST', `/wholesale/parties/${lineId}/settlement`, {});
+    assert.equal(receipt.status, 201);
+    const prod = receipt.body.data.summary.products[0];
+    assert.deepEqual([prod.issued, prod.sold, prod.returned, prod.remaining], [50, 30, 20, 0]);
+  });
+
+  it('silver reports and dashboard totals', async () => {
+    for (const report of ['silver-balance', 'silver-ledger', 'settlements']) {
+      const r = await api('GET', `/reports/${report}?from=2020-01-01&to=2100-01-01`);
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      assert.ok(r.body.data.length > 0, report);
+    }
+    const d = await api('GET', '/dashboard?type=wholesale');
+    // The dashboard total equals the sum of every account's pure outstanding.
+    const bal = (await api('GET', '/reports/silver-balance?to=2100-01-01')).body.data as Json[];
+    const sum = bal.reduce((a, r) => a + Number(r.pure_outstanding), 0);
+    assert.ok(Math.abs(Number(d.body.data.silver_outstanding) - sum) < 0.0001);
+  });
+});
+
+describe('Silver bills: original bill, payment receipts, silver returns and ledger', () => {
+  let shopId = 0;
+  let partyId = 0;
+  let billId = 0;
+  const kolusu = (weight: string, quantity: number, touch?: string) => ({
+    category: 'Anklet', metal: 'silver', product_name: 'Kolusu', weight, quantity, making_charges: '0', discount: '0', ...(touch ? { touch } : {}),
+  });
+
+  before(async () => {
+    const s = await api('POST', '/wholesale/parties', { name: 'Ledger Shop', mobile_number: '9345678921', party_type: 'shopkeeper' });
+    assert.equal(s.status, 201, JSON.stringify(s.body));
+    shopId = s.body.data.id;
+    const p = await api('POST', '/wholesale/parties', { name: 'Ledger Party', mobile_number: '9345678922', party_type: 'party' });
+    partyId = p.body.data.id;
+  });
+
+  it('Dec 1: the original bill opens a 4,000 g pure balance and is saved as created', async () => {
+    const r = await api('POST', '/invoices/wholesale', { party_id: shopId, items: [kolusu('1000', 4, '100')], payments: [] });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    billId = r.body.data.id;
+    assert.equal(r.body.data.items[0].touch, '100.00');
+    assert.equal(r.body.data.items[0].pureWeight, '4000.0000');
+    assert.equal(r.body.data.silverBill.original_pure, '4000.0000');
+    assert.equal(r.body.data.silverBill.pure_credit, '0.0000');
+    assert.equal(r.body.data.silverBill.pure_outstanding, '4000.0000');
+    // Rupees owed alongside: the bill total (4,000 g x the bill's silver rate).
+    assert.equal(Number(r.body.data.silverBill.amount_outstanding), Number(r.body.data.grandTotal));
+    // The rupees are carried on the pure balance, not counted again as rupees outstanding.
+    assert.equal(r.body.data.paymentStatus, 'paid');
+    // The customer's rupee outstanding is the silver bill's rupee balance (counted once).
+    assert.equal((await api('GET', `/wholesale/parties/${shopId}`)).body.data.stats.outstanding, r.body.data.grandTotal);
+  });
+
+  it('Dec 2: a later payment of Rs 50,000 at Rs 178.57/g gets its own receipt and takes 280 g off', async () => {
+    const pay = await api('POST', `/wholesale/bills/${billId}/entries`, {
+      type: 'cash', amount: '50000', silver_rate: '178.57', date: '2026-12-02T10:00:00.000Z', client_ref: 'bill-pay-1',
+    }, staffToken);
+    assert.equal(pay.status, 201, JSON.stringify(pay.body));
+    assert.match(pay.body.data.entry.receiptNumber, /^SMJ-PR-2026-\d{5}$/);
+    assert.equal(pay.body.data.entry.invoiceId, billId); // linked to the original bill
+    assert.equal(pay.body.data.summary.pure_outstanding, '3719.9978');
+    // Repeating the same request does not pay twice.
+    const again = await api('POST', `/wholesale/bills/${billId}/entries`, { type: 'cash', amount: '50000', silver_rate: '178.57', client_ref: 'bill-pay-1' }, staffToken);
+    assert.equal(again.body.data.duplicate, true);
+    assert.equal(again.body.data.summary.pure_outstanding, '3719.9978');
+
+    const receipt = (await api('GET', `/wholesale/receipts/${pay.body.data.entry.id}`)).body.data;
+    assert.equal(receipt.invoice_number, (await api('GET', `/invoices/${billId}`)).body.data.invoiceNumber);
+    assert.equal(receipt.balance_before, '4000.0000');
+    assert.equal(receipt.balance_after, '3719.9978');
+  });
+
+  it('Dec 3: 2,000 g returned at 85% touch gets a silver return receipt; 2,020 g is left', async () => {
+    const ret = await api('POST', `/wholesale/bills/${billId}/entries`, { type: 'return', gross_weight: '2000', touch: '85', date: '2026-12-03T10:00:00.000Z' }, staffToken);
+    assert.equal(ret.status, 201, JSON.stringify(ret.body));
+    assert.match(ret.body.data.entry.receiptNumber, /^SMJ-SR-2026-\d{5}$/);
+    assert.equal(ret.body.data.entry.pureWeight, '1700.0000');
+    assert.equal(ret.body.data.summary.pure_outstanding, '2019.9978'); // 2,020 g
+
+    const account = (await api('GET', `/wholesale/bills/${billId}`)).body.data;
+    assert.deepEqual(account.entries.map((e: Json) => [e.entry_type, e.balance_after]), [
+      ['bill', '4000.0000'],
+      ['cash', '3719.9978'],
+      ['return', '2019.9978'],
+    ]);
+    assert.equal(account.summary.original_pure, '4000.0000');
+    assert.equal(account.summary.return_gross, '2000.000');
+  });
+
+  it('the original bill is never edited; corrections are adjustments with a reason by an admin', async () => {
+    const edit = await api('PUT', `/invoices/${billId}`, { items: [kolusu('900', 4, '100')], payments: [] });
+    assert.equal(edit.status, 409);
+    assert.equal(edit.body.error.code, 'bill_locked');
+    assert.equal((await api('POST', `/invoices/${billId}/payments`, { amount: '10', method: 'cash' })).status, 409);
+    // More than is outstanding on the bill is refused.
+    const over = await api('POST', `/wholesale/bills/${billId}/entries`, { type: 'return', gross_weight: '3000', touch: '100' });
+    assert.equal(over.body.error.code, 'exceeds_outstanding');
+
+    assert.equal((await api('POST', `/wholesale/bills/${billId}/entries`, { type: 'adjust_less', pure_weight: '19.9978', notes: 'Rounding agreed' }, staffToken)).status, 403);
+    assert.equal((await api('POST', `/wholesale/bills/${billId}/entries`, { type: 'adjust_less', pure_weight: '19.9978' })).status, 400);
+    const adj = await api('POST', `/wholesale/bills/${billId}/entries`, { type: 'adjust_less', pure_weight: '19.9978', notes: 'Rounding agreed with owner' });
+    assert.equal(adj.status, 201, JSON.stringify(adj.body));
+    assert.match(adj.body.data.entry.receiptNumber, /^SMJ-ADJ-/);
+    assert.equal(adj.body.data.summary.pure_outstanding, '2000.0000');
+  });
+
+  it('several bills per customer, each with its own balance, plus the total across them', async () => {
+    const second = await api('POST', '/invoices/wholesale', {
+      party_id: shopId,
+      items: [kolusu('100', 1, '92.5')],
+      // Pure silver handed over with the bill and part paid in cash, both credited to this bill.
+      exchange_items: [{ kind: 'silver', item_name: 'Pure silver', weight: '20', less_weight: '0', touch: '85', rate: '100' }],
+      payments: [{ amount: '1000', method: 'cash' }],
+    });
+    assert.equal(second.status, 201, JSON.stringify(second.body));
+    const s2 = second.body.data;
+    const rate = Number(s2.silverRatePerGram);
+    // 92.5 g pure - 17 g returned - Rs 1,000 at the bill's rate
+    const expected = 92.5 - 17 - Math.round((1000 / rate) * 10000) / 10000;
+    assert.ok(Math.abs(Number(s2.silverBill.pure_outstanding) - expected) < 0.0002, `${s2.silverBill.pure_outstanding} vs ${expected}`);
+
+    const bills = (await api('GET', `/wholesale/parties/${shopId}/bills`)).body.data as Json[];
+    assert.equal(bills.length, 2);
+    const total = bills.reduce((a, b) => a + Number(b.pure_outstanding), 0);
+    const account = (await api('GET', `/wholesale/parties/${shopId}/silver`)).body.data.summary;
+    assert.ok(Math.abs(Number(account.pure_outstanding) - total) < 0.0001);
+    // The statement shows receipts and bill numbers on every entry.
+    const statement = (await api('GET', `/wholesale/parties/${shopId}/silver`)).body.data.entries as Json[];
+    assert.ok(statement.every((e) => e.invoice_number));
+    assert.ok(statement.filter((e) => e.entry_type === 'cash').every((e) => e.receipt_number));
+  });
+
+  it('an ordinary party keeps an ordinary rupee bill', async () => {
+    const r = await api('POST', '/invoices/wholesale', { party_id: partyId, items: [kolusu('10', 1)], payments: [] });
+    assert.equal(r.status, 201);
+    assert.equal(r.body.data.paymentStatus, 'unpaid');
+    assert.equal(r.body.data.silverBill, null);
+    assert.equal(r.body.data.items[0].touch, null);
+  });
+});
+
+describe('Parent and child bills: two balances and stock in / out', () => {
+  let gowthamId = 0;
+  let barId = 0;
+  let kolusuId = 0;
+  let parentId = 0;
+  let rate = 0;
+  const stockOf = async (id: number) =>
+    (await query<{ quantity: number; stock_weight: string }>('SELECT quantity, stock_weight FROM products WHERE id = $1', [id]))[0];
+
+  before(async () => {
+    const g = await api('POST', '/wholesale/parties', { name: 'Gowtham', mobile_number: '9345678931', party_type: 'shopkeeper' });
+    assert.equal(g.status, 201, JSON.stringify(g.body));
+    gowthamId = g.body.data.id;
+    // Raw silver kept by weight, and a piece product.
+    const bar = await api('POST', '/stock/inward', { product_name: 'Silver Bar', category: 'Bullion', metal: 'silver', stock_unit: 'gram', weight: '10000', quantity: 1, purchase_price: '170' });
+    assert.equal(bar.status, 201, JSON.stringify(bar.body));
+    barId = bar.body.data.product.id;
+    const k = await api('POST', '/stock/inward', { product_name: 'Kolusu Pair', category: 'Anklet', metal: 'silver', weight: '15', quantity: 30, purchase_price: '2500' });
+    kolusuId = k.body.data.product.id;
+  });
+
+  it('parent bill: 4 kg of silver to Gowtham; stock goes out as Stock Outward', async () => {
+    const r = await api('POST', '/invoices/wholesale', {
+      party_id: gowthamId,
+      items: [{ product_id: barId, category: 'Bullion', metal: 'silver', weight: '4000', quantity: 1, touch: '100', making_charges: '0', discount: '0' }],
+      payments: [],
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    parentId = r.body.data.id;
+    rate = Number(r.body.data.silverRatePerGram);
+    assert.equal(r.body.data.silverBill.pure_outstanding, '4000.0000');
+    assert.equal(Number(r.body.data.silverBill.amount_outstanding), 4000 * rate);
+    assert.equal((await stockOf(barId)).stock_weight, '6000.000');
+    const [mv] = await query<{ movement_type: string }>(`SELECT movement_type FROM stock_movements WHERE reference_type = 'invoice' AND reference_id = $1`, [parentId]);
+    assert.equal(mv.movement_type, 'outward');
+  });
+
+  it('child bill 1: cash Rs 50,000 at Rs 178.57/g lowers both balances; no stock moves', async () => {
+    const before = await query('SELECT count(*)::int AS n FROM stock_movements');
+    const c = await api('POST', `/wholesale/bills/${parentId}/children`, { returns: [{ type: 'cash', amount: '50000', rate: '178.57' }] }, staffToken);
+    assert.equal(c.status, 201, JSON.stringify(c.body));
+    assert.match(c.body.data.invoiceNumber, /\/C1$/);
+    assert.equal(c.body.data.parentInvoice.id, parentId);
+    assert.equal(c.body.data.silverReturns[0].pure_weight, '280.0022');
+    assert.match(c.body.data.silverReturns[0].receipt_number, /^SMJ-PR-/);
+    assert.equal(c.body.data.silverBill.pure_outstanding, '3719.9978');
+    assert.equal(Number(c.body.data.silverBill.amount_outstanding), 4000 * rate - 50000);
+    const after = await query('SELECT count(*)::int AS n FROM stock_movements');
+    assert.deepEqual(after, before);
+  });
+
+  it('child bill 2: takes 10 Kolusu (section A) and returns 2 kg at 85% plus 2 Kolusu (section B)', async () => {
+    const rawBefore = Number((await query<{ stock_weight: string }>(`SELECT stock_weight FROM products WHERE product_name = 'Raw Silver' AND category = 'Bullion'`))[0]?.stock_weight ?? 0);
+    const c = await api('POST', `/wholesale/bills/${parentId}/children`, {
+      items: [{ product_id: kolusuId, category: 'Anklet', metal: 'silver', weight: '15', quantity: 10, touch: '85', making_charges: '0', discount: '0' }],
+      returns: [
+        { type: 'silver', gross_weight: '2000', touch: '85', rate: '178.57' },
+        { type: 'product', product_id: kolusuId, quantity: 2, touch: '85', rate: '178.57' },
+      ],
+    });
+    assert.equal(c.status, 201, JSON.stringify(c.body));
+    const child = c.body.data;
+    assert.match(child.invoiceNumber, /\/C2$/);
+    assert.equal(child.items[0].pureWeight, '127.5000'); // 10 x 15 g x 85%
+    const silver = child.silverReturns.find((x: Json) => x.entry_type === 'return');
+    assert.equal(silver.pure_weight, '1700.0000');
+    assert.equal(silver.amount, '303569.00'); // 1,700 g x Rs 178.57
+    // 4000 - 280.0022 + 127.5 - 1700 - 25.5
+    assert.equal(child.silverBill.pure_outstanding, '2121.9978');
+
+    // Stock: 10 Kolusu out, 2 back; 2,000 g of returned silver into Raw Silver.
+    assert.equal((await stockOf(kolusuId)).quantity, 30 - 10 + 2);
+    const [raw] = await query<{ stock_weight: string }>(`SELECT stock_weight FROM products WHERE product_name = 'Raw Silver' AND category = 'Bullion'`);
+    assert.equal(Number(raw.stock_weight) - rawBefore, 2000);
+  });
+
+  it('the parent bill is never changed; the account shows both balances and every child bill', async () => {
+    const acct = (await api('GET', `/wholesale/bills/${parentId}`)).body.data;
+    assert.equal(acct.invoice.grandTotal, (4000 * rate).toFixed(2));
+    assert.equal(acct.invoice.items.length, 1);
+    assert.equal(acct.children.length, 2);
+    assert.equal(acct.summary.original_pure, '4000.0000');
+    assert.equal(acct.summary.taken_pure, '127.5000');
+    assert.equal(acct.summary.pure_outstanding, '2121.9978');
+    const kolusuValue = 10 * 15 * rate; // section A priced at the day's rate
+    const expected = 4000 * rate + kolusuValue - 50000 - 303569 - Number(acct.summary.product_return_value);
+    assert.ok(Math.abs(Number(acct.summary.amount_outstanding) - expected) < 0.01, `${acct.summary.amount_outstanding} vs ${expected}`);
+    assert.equal(acct.entries[acct.entries.length - 1].balance_after, '2121.9978');
+
+    // Child bills are locked too.
+    assert.equal((await api('PUT', `/invoices/${acct.children[0].id}`, { items: [], payments: [] })).status, 400);
+    // The customer's rupee outstanding includes the silver bill.
+    const list = (await api('GET', '/wholesale/parties?type=shopkeeper')).body.data as Json[];
+    const g = list.find((p) => p.id === gowthamId)!;
+    assert.ok(Math.abs(Number(g.outstanding) - expected) < 0.01);
+    assert.ok(Math.abs(Number(g.silver_outstanding) - 2121.9978) < 0.0001);
+  });
+
+  it('refuses an empty child bill, gold in section A, and returning more pure silver than is owed', async () => {
+    assert.equal((await api('POST', `/wholesale/bills/${parentId}/children`, {})).body.error.code, 'empty_child_bill');
+    const gold = await api('POST', `/wholesale/bills/${parentId}/children`, {
+      items: [{ category: 'Ring', metal: 'gold', product_name: 'Ring', weight: '1', quantity: 1, making_charges: '0', discount: '0' }],
+    });
+    assert.equal(gold.body.error.code, 'silver_only');
+    const over = await api('POST', `/wholesale/bills/${parentId}/children`, { returns: [{ type: 'silver', gross_weight: '5000', touch: '100', rate: '178.57' }] });
+    assert.equal(over.body.error.code, 'exceeds_outstanding');
+    // Nothing was saved by the refused requests.
+    assert.equal((await api('GET', `/wholesale/bills/${parentId}`)).body.data.children.length, 2);
+    // A child bill cannot have children of its own.
+    const childId = (await api('GET', `/wholesale/bills/${parentId}`)).body.data.children[0].id;
+    assert.equal((await api('POST', `/wholesale/bills/${childId}/children`, { returns: [{ type: 'cash', amount: '1', rate: '100' }] })).body.error.code, 'not_parent_bill');
+  });
+});
+
+describe('Silver return: value from weight, touch and rate; deducted from both balances', () => {
+  it('Gowtham returns 2 kg at 85% at Rs 2,00,000/kg: Rs 3,40,000 and 1.7 kg come off; silver goes to Stock Inward', async () => {
+    const g = await api('POST', '/wholesale/parties', { name: 'Gowtham R', mobile_number: '9345678941', party_type: 'shopkeeper' });
+    const bill = await api('POST', '/invoices/wholesale', {
+      party_id: g.body.data.id,
+      items: [{ category: 'Bullion', metal: 'silver', product_name: 'Silver', weight: '4000', quantity: 1, touch: '100', making_charges: '0', discount: '0' }],
+      payments: [],
+    });
+    assert.equal(bill.status, 201, JSON.stringify(bill.body));
+    const before = (await api('GET', `/wholesale/bills/${bill.body.data.id}`)).body.data.summary;
+    const [rawBefore] = await query<{ w: string }>(`SELECT COALESCE(sum(stock_weight), 0)::text AS w FROM products WHERE category = 'Bullion' AND product_name = 'Raw Silver'`);
+
+    const ret = await api('POST', `/wholesale/bills/${bill.body.data.id}/entries`, {
+      type: 'return', gross_weight: '2000', touch: '85', silver_rate: '200', date: '2026-12-03T10:00:00.000Z',
+    });
+    assert.equal(ret.status, 201, JSON.stringify(ret.body));
+    assert.equal(ret.body.data.entry.pureWeight, '1700.0000');
+    assert.equal(ret.body.data.entry.amount, '340000.00');
+    const after = ret.body.data.summary;
+    assert.equal((Number(before.amount_outstanding) - Number(after.amount_outstanding)).toFixed(2), '340000.00');
+    assert.equal((Number(before.pure_outstanding) - Number(after.pure_outstanding)).toFixed(4), '1700.0000');
+    const [rawAfter] = await query<{ w: string }>(`SELECT COALESCE(sum(stock_weight), 0)::text AS w FROM products WHERE category = 'Bullion' AND product_name = 'Raw Silver'`);
+    assert.equal(Number(rawAfter.w) - Number(rawBefore.w), 2000);
+
+    // Without a rate, the rate set for the return date is used (still never typed by hand as an amount).
+    const auto = await api('POST', `/wholesale/bills/${bill.body.data.id}/entries`, { type: 'return', gross_weight: '100', touch: '90' });
+    assert.equal(auto.status, 201, JSON.stringify(auto.body));
+    const rate = Number((await api('GET', '/gold-rates/on')).body.data.silverRatePerGram);
+    assert.equal(Number(auto.body.data.entry.amount), Math.round(90 * rate * 100) / 100);
   });
 });

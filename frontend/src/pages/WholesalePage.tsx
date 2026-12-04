@@ -1,15 +1,17 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { PackageMinus, Pencil, Plus, Receipt, Store, Truck, UserRound, Users } from 'lucide-react';
+import { PackageMinus, Pencil, Plus, Receipt, Store, Truck, UserRound } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useToast } from '../context/AppProviders';
 import { api, ApiError } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
 import { digitsOnly, formatDate, formatInt, formatMoney, num } from '../lib/format';
 import { localName } from '../lib/transliterate';
+import { formatKg } from '../lib/silver';
 import type { DistributionRow, Party, PartyType } from '../lib/types';
 import { Badge, Button, Card, DataTable, Input, Modal, PageHeader, Tabs, Textarea } from '../components/ui';
 import { DistributionBadge } from '../components/badges';
+import { FEATURES } from '../lib/features';
 
 type Tab = PartyType | 'distributions';
 
@@ -18,7 +20,9 @@ export default function WholesalePage() {
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const tab = (params.get('tab') as Tab) || 'party';
+  const tabParam = params.get('tab') as Tab | null;
+  const hidden = tabParam === 'party' || (tabParam === 'distributions' && !FEATURES.stockDistribution);
+  const tab: Tab = tabParam && !hidden ? tabParam : 'shopkeeper';
   const setTab = (k: Tab) => setParams({ tab: k }, { replace: true });
 
   return (
@@ -28,7 +32,7 @@ export default function WholesalePage() {
         subtitle={t('wholesale.subtitle')}
         actions={
           <>
-            {isAdmin && (
+            {isAdmin && FEATURES.stockDistribution && (
               <Button variant="outline" icon={PackageMinus} onClick={() => navigate('/stock?tab=outward')}>
                 {t('wholesale.issueStock')}
               </Button>
@@ -43,16 +47,19 @@ export default function WholesalePage() {
         value={tab}
         onChange={setTab}
         tabs={[
-          { key: 'party', label: t('partyTypesPlural.party'), icon: Users },
           { key: 'shopkeeper', label: t('partyTypesPlural.shopkeeper'), icon: Store },
           { key: 'line_member', label: t('partyTypesPlural.line_member'), icon: UserRound },
-          { key: 'distributions', label: t('wholesale.distributions'), icon: Truck },
+          ...(FEATURES.stockDistribution ? [{ key: 'distributions' as const, label: t('wholesale.distributions'), icon: Truck }] : []),
         ]}
       />
       {tab === 'distributions' ? <DistributionList /> : <PartyList key={tab} type={tab} />}
     </div>
   );
 }
+
+/** Numbers stay on one line; long headings wrap to two lines so the table fits without scrolling. */
+const NUM = 'whitespace-nowrap tabular';
+const wrapHeader = (label: string) => <span className="inline-block max-w-30 whitespace-normal leading-tight">{label}</span>;
 
 function PartyList({ type }: { type: PartyType }) {
   const { t, lang } = useI18n();
@@ -93,6 +100,7 @@ function PartyList({ type }: { type: PartyType }) {
           {
             key: 'name',
             header: t('common.name'),
+            className: 'whitespace-nowrap',
             render: (r) => (
               <div>
                 <p className="font-medium">{localName(lang, r.name)}</p>
@@ -100,15 +108,37 @@ function PartyList({ type }: { type: PartyType }) {
               </div>
             ),
           },
-          { key: 'issued', header: type === 'shopkeeper' ? t('wholesale.stockReceived') : t('wholesale.stockIssued'), align: 'right', render: (r) => formatInt(r.stock_issued) },
-          { key: 'sold', header: t('wholesale.stockSold'), align: 'right', render: (r) => formatInt(r.stock_sold), hideSm: true },
-          { key: 'ret', header: t('wholesale.stockReturned'), align: 'right', render: (r) => formatInt(r.stock_returned), hideSm: true },
-          { key: 'rem', header: t('wholesale.remaining'), align: 'right', render: (r) => <span className="font-semibold">{formatInt(r.stock_remaining)}</span> },
-          { key: 'sales', header: t('wholesale.salesTotal'), align: 'right', render: (r) => formatMoney(r.sales_total), hideSm: true },
+          // Pieces issued / sold / returned / still held: only with stock distributions switched on.
+          ...(FEATURES.stockDistribution
+            ? [
+                { key: 'issued', header: wrapHeader(type === 'shopkeeper' ? t('wholesale.stockReceived') : t('wholesale.stockIssued')), align: 'right' as const, className: NUM, render: (r: Party) => formatInt(r.stock_issued) },
+                { key: 'sold', header: wrapHeader(t('wholesale.stockSold')), align: 'right' as const, className: NUM, render: (r: Party) => formatInt(r.stock_sold), hideSm: true },
+                { key: 'ret', header: wrapHeader(t('wholesale.stockReturned')), align: 'right' as const, className: NUM, render: (r: Party) => formatInt(r.stock_returned), hideSm: true },
+                { key: 'rem', header: wrapHeader(t('wholesale.remaining')), align: 'right' as const, className: NUM, render: (r: Party) => <span className="font-semibold">{formatInt(r.stock_remaining)}</span> },
+              ]
+            : []),
+          { key: 'sales', header: wrapHeader(t('wholesale.salesTotal')), align: 'right', className: NUM, render: (r) => formatMoney(r.sales_total), hideSm: true },
+          // Pure silver still owed (silver account), shown next to the money outstanding.
+          ...(type !== 'party'
+            ? [
+                {
+                  key: 'silver',
+                  header: wrapHeader(t('silver.pureOutstanding')),
+                  align: 'right' as const,
+                  className: NUM,
+                  render: (r: Party) => (
+                    <span className={num(r.silver_outstanding) > 0 ? 'tabular font-medium text-amber-700 dark:text-amber-300' : 'tabular'}>
+                      {formatKg(r.silver_outstanding)}
+                    </span>
+                  ),
+                },
+              ]
+            : []),
           {
             key: 'out',
-            header: t('wholesale.outstanding'),
+            header: wrapHeader(t('wholesale.outstanding')),
             align: 'right',
+            className: NUM,
             render: (r) => <span className={num(r.outstanding) > 0 ? 'font-medium text-red-600 dark:text-red-400' : ''}>{formatMoney(r.outstanding)}</span>,
           },
           {

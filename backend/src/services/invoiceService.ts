@@ -1,29 +1,35 @@
-import { asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import type { DbOrTx, Tx } from '../config/db.js';
 import {
+  CATEGORIES,
   customers,
   invoiceItems,
   invoices,
   payments,
+  silverLedger,
   products,
   users,
   wholesaleParties,
 } from '../models/schema.js';
 import { badRequest, conflict, notFound } from '../utils/errors.js';
-import { calculateExchange, calculateLine, fromMilligrams, fromPaise, toMilligrams, toPaise } from '../utils/money.js';
+import { calculateExchange, calculateLine, fromMilligrams, fromPaise, toMilligrams, toPaise, toRate } from '../utils/money.js';
 import { getCurrentRate } from './goldRateService.js';
 import { decrementStock, incrementStock, recordMovement, totalWeight } from './stockService.js';
+import { addSilverEntry, billBalance, lockParty, silverBalance } from './silverService.js';
+import { fromPureUnits, pureFromCash, pureFromGross, toPureUnits, valueOfPure } from '../utils/silver.js';
 
 export interface InvoiceItemInput {
   product_id?: number | null;
   product_name?: string | null;
-  category: 'Tumbler' | 'Chain' | 'Anklet' | 'Ring';
+  category: (typeof CATEGORIES)[number];
   metal: 'gold' | 'silver';
   description?: string | null;
   weight: string;
   quantity: number;
   making_charges: string;
   discount: string;
+  /** Purity % of the line (silver bills to shopkeepers / line members). */
+  touch?: string | null;
 }
 
 export interface PaymentInput {
@@ -36,6 +42,7 @@ export type GstType = 'none' | 'cgst_sgst' | 'igst';
 
 /** Old item the customer gives in exchange (deducted from the bill). */
 export interface ExchangeItemInput {
+  kind?: 'item' | 'silver';
   item_name: string;
   category?: string | null;
   metal?: string | null;
@@ -108,6 +115,9 @@ interface Line {
   metal: InvoiceItemInput['metal'];
   lineRate: string;
   calc: ReturnType<typeof calculateLine>;
+  /** Silver bills: purity % and pure weight (weight x quantity x touch / 100), 0.1 mg units. */
+  touch: string | null;
+  pure: bigint | null;
 }
 
 /** Resolves products and recalculates every line and total on the server (client totals are never trusted). */
@@ -118,6 +128,8 @@ async function computeInvoice(
   gstRateInput: string | undefined,
   rates: { gold: string; silver: string },
   exchangeInput: ExchangeItemInput[] = [],
+  /** Shopkeeper / line member bill: silver lines get a touch (100% unless given) and a pure weight. */
+  silverBill = false,
 ) {
   if (items.length === 0) throw badRequest('no_items', 'Add at least one product to the invoice');
   const lines: Line[] = [];
@@ -149,7 +161,10 @@ async function computeInvoice(
         { line: index + 1 },
       );
     }
-    lines.push({ item, productName, category, metal, lineRate, calc });
+    // Pure weight = weight x quantity x touch / 100 (silver lines of a silver bill).
+    const touch = silverBill && metal === 'silver' ? item.touch || '100' : null;
+    const pure = touch ? pureFromGross(fromMilligrams(calc.weightMg), touch) : null;
+    lines.push({ item, productName, category, metal, lineRate, calc, touch, pure });
   }
 
   const sum = (pick: (l: Line) => bigint) => lines.reduce((acc, l) => acc + pick(l), 0n);
@@ -176,6 +191,7 @@ async function computeInvoice(
       throw badRequest('exchange_weight_invalid', `Old item ${index + 1}: less weight must be smaller than the weight`, { line: index + 1 });
     }
     return {
+      kind: e.kind ?? 'item',
       item_name: e.item_name.trim(),
       category: e.category ?? null,
       metal: e.metal ?? null,
@@ -212,6 +228,8 @@ async function writeLines(
   invoice: { id: number; invoiceNumber: string; invoiceType: string; partyId: number | null },
   lines: Line[],
   userId: number,
+  /** Silver bills give stock out to the party on account: logged as Stock Outward, not a sale. */
+  movement: 'sold' | 'outward' = 'sold',
 ) {
   for (const line of lines) {
     await tx.insert(invoiceItems).values({
@@ -228,20 +246,22 @@ async function writeLines(
       makingCharges: fromPaise(line.calc.makingCharges),
       discount: fromPaise(line.calc.discount),
       totalAmount: fromPaise(line.calc.total),
+      touch: line.touch,
+      pureWeight: line.pure !== null ? fromPureUnits(line.pure) : null,
     });
 
     if (line.item.product_id) {
       await decrementStock(tx, line.item.product_id, line.item.quantity, totalWeight(line.item.weight, line.item.quantity));
       await recordMovement(tx, {
         productId: line.item.product_id,
-        movementType: 'sold',
+        movementType: movement,
         quantity: line.item.quantity,
         weight: totalWeight(line.item.weight, line.item.quantity),
         toPartyId: invoice.invoiceType === 'wholesale' ? invoice.partyId : null,
         referenceType: 'invoice',
         referenceId: invoice.id,
         createdBy: userId,
-        remarks: `${invoice.invoiceType === 'retail' ? 'Retail' : 'Wholesale'} sale - ${invoice.invoiceNumber}`,
+        remarks: movement === 'outward' ? `Issued on silver bill ${invoice.invoiceNumber}` : `${invoice.invoiceType === 'retail' ? 'Retail' : 'Wholesale'} sale - ${invoice.invoiceNumber}`,
       });
     }
   }
@@ -266,23 +286,26 @@ export async function createInvoice(tx: Tx, input: CreateInvoiceInput) {
   }
 
   // Validate the owner.
+  let silverParty = false;
   if (input.type === 'retail') {
     const [c] = await tx.select({ id: customers.id }).from(customers).where(eq(customers.id, input.customerId!));
     if (!c) throw notFound('Customer');
   } else {
     const [p] = await tx
-      .select({ id: wholesaleParties.id, isActive: wholesaleParties.isActive })
+      .select({ id: wholesaleParties.id, isActive: wholesaleParties.isActive, partyType: wholesaleParties.partyType })
       .from(wholesaleParties)
       .where(eq(wholesaleParties.id, input.partyId!));
     if (!p) throw notFound('Wholesale party');
     if (!p.isActive) throw badRequest('party_inactive', 'This wholesale party is inactive');
+    // Shopkeepers / line members are billed in pure silver (see openSilverBill).
+    silverParty = SILVER_ACCOUNT_TYPES.includes(p.partyType);
   }
 
   const paidNow = sumPayments(input.payments ?? []);
   const { lines, totals, exchangeItems } = await computeInvoice(tx, input.items, input.overallDiscount, input.gstRate, {
     gold: rate.goldRatePerGram,
     silver: rate.silverRatePerGram,
-  }, input.exchangeItems ?? []);
+  }, input.exchangeItems ?? [], silverParty);
   const { totalWeightMg, goldAmount, makingCharges, subtotal, itemDiscount, overallDiscount, discount, gstRateX100, gstAmount, grandTotal } = totals;
   if (paidNow > grandTotal) {
     throw badRequest('payment_exceeds_total', 'Payment amount cannot exceed the grand total');
@@ -327,11 +350,372 @@ export async function createInvoice(tx: Tx, input: CreateInvoiceInput) {
     })
     .returning();
 
-  await writeLines(tx, invoice, lines, input.userId);
+  // Shopkeeper / line member with silver lines: a silver (parent) bill; its stock leaves as Stock Outward.
+  const isSilverBill = silverParty && lines.every((l) => l.metal === 'silver');
+  await writeLines(tx, invoice, lines, input.userId, isSilverBill ? 'outward' : 'sold');
 
   await insertPayments(tx, invoice.id, input.payments ?? [], input.userId);
 
+  // Silver bill: opens the bill's own pure-silver and rupee balances.
+  const finalPaid =
+    isSilverBill
+      ? await openSilverBill(tx, invoice, lines, exchangeItems, input.payments ?? [], grandTotal, paidNow, input.userId)
+      : paidNow;
+  if (finalPaid !== paidNow) {
+    const [updated] = await tx
+      .update(invoices)
+      .set({ amountPaid: fromPaise(finalPaid), paymentStatus: paymentStatus(finalPaid, grandTotal) })
+      .where(eq(invoices.id, invoice.id))
+      .returning();
+    return updated;
+  }
   return invoice;
+}
+
+/**
+ * The raw silver stock item (category Bullion, kept in grams). Silver returned by customers is added
+ * here; it is created the first time it is needed.
+ */
+export async function rawSilverProduct(tx: Tx) {
+  const [found] = await tx
+    .select()
+    .from(products)
+    .where(and(eq(products.category, 'Bullion'), eq(products.metal, 'silver'), eq(products.stockUnit, 'gram')))
+    .orderBy(asc(products.id))
+    .limit(1);
+  if (found) return found;
+  const [created] = await tx
+    .insert(products)
+    .values({ productName: 'Raw Silver', category: 'Bullion', metal: 'silver', stockUnit: 'gram', weight: '0', quantity: 0, purchasePrice: '0', description: 'Silver received from customers (gross grams)' })
+    .returning();
+  return created;
+}
+
+/** Silver brought back by a customer: Stock Inward of its gross grams into Raw Silver. */
+export async function rawSilverInward(
+  tx: Tx,
+  grossGrams: string,
+  partyId: number,
+  inv: { id: number; invoiceNumber: string } | null,
+  userId: number,
+  date: Date,
+) {
+  const raw = await rawSilverProduct(tx);
+  const grams = fromMilligrams(toMilligrams(grossGrams));
+  await incrementStock(tx, raw.id, 1, grams);
+  await recordMovement(tx, {
+    productId: raw.id,
+    movementType: 'inward',
+    quantity: 1,
+    weight: grams,
+    fromPartyId: partyId,
+    referenceType: inv ? 'invoice' : null,
+    referenceId: inv?.id ?? null,
+    movementDate: date,
+    createdBy: userId,
+    remarks: inv ? `Silver returned - ${inv.invoiceNumber}` : 'Silver returned (customer account)',
+  });
+}
+
+/** The silver rate per gram that applied on a date (the last rate set on or before it; else the oldest). */
+export async function silverRateOn(db: DbOrTx, date: Date): Promise<string | null> {
+  const r = await db.execute<{ rate: string }>(sql`
+    SELECT silver_rate_per_gram::text AS rate FROM gold_rates
+    ORDER BY (effective_date <= ${date.toISOString()}) DESC,
+             CASE WHEN effective_date <= ${date.toISOString()} THEN effective_date END DESC NULLS LAST,
+             effective_date ASC, id DESC
+    LIMIT 1
+  `);
+  return r.rows[0]?.rate ?? null;
+}
+
+export type ChildReturnInput =
+  | { type: 'silver'; gross_weight: string; touch: string; rate: string }
+  | { type: 'cash'; amount: string; rate: string; method?: string }
+  | { type: 'product'; product_id: number; quantity: number; touch: string; rate: string };
+
+export interface ChildBillInput {
+  parentId: number;
+  date?: Date;
+  /** Section A: silver / products taken on this visit (may be empty). */
+  items: InvoiceItemInput[];
+  /** Section B: what is brought back - pure silver, cash or products (may be empty). */
+  returns: ChildReturnInput[];
+  notes?: string | null;
+  userId: number;
+}
+
+/** Rupee value of pure silver at a rate per gram: pure (0.1 mg units) x rate (paise) / 10,000, rounded. */
+// (value of pure silver at a rate: valueOfPure in utils/silver)
+
+/**
+ * A child bill on a later visit, linked to its parent silver bill (which is never changed):
+ *  A. silver / products taken  -> Stock Outward, adds to both balances (pure and rupees);
+ *  B. returns:
+ *     - pure silver: gross x touch / 100 = pure; valued at the day's rate; Stock Inward (Raw Silver)
+ *     - cash: amount / the day's rate = pure equivalent; no stock movement
+ *     - products: pieces back into their stock; pure = pieces x weight x touch / 100
+ * Each return gets its own receipt. The pure balance of the bill group may not go below zero.
+ */
+export async function createChildBill(tx: Tx, input: ChildBillInput) {
+  if (!input.items.length && !input.returns.length) {
+    throw badRequest('empty_child_bill', 'Add silver taken or something returned');
+  }
+  const [parent] = await tx.select().from(invoices).where(eq(invoices.id, input.parentId));
+  if (!parent || parent.invoiceType !== 'wholesale' || !parent.partyId) throw notFound('Parent bill');
+  if (parent.parentInvoiceId) throw badRequest('not_parent_bill', 'A child bill can only be added to a parent bill');
+  const [opened] = await tx
+    .select({ id: silverLedger.id })
+    .from(silverLedger)
+    .where(and(eq(silverLedger.invoiceId, parent.id), eq(silverLedger.entryType, 'bill')));
+  if (!opened) throw badRequest('not_silver_bill', 'This bill has no pure-silver balance');
+  const partyId = parent.partyId;
+  await lockParty(tx, partyId);
+  const rate = await getCurrentRate(tx);
+  if (!rate) throw conflict('no_gold_rate', "Today's rate has not been set. Ask an administrator to update it.");
+  const date = input.date ?? new Date();
+
+  // Section A: priced at today's rate, every line silver with a touch.
+  const computed = input.items.length
+    ? await computeInvoice(tx, input.items, '0', '0', { gold: rate.goldRatePerGram, silver: rate.silverRatePerGram }, [], true)
+    : null;
+  if (computed && !computed.lines.every((l) => l.metal === 'silver')) {
+    throw badRequest('silver_only', 'A child bill takes silver items only');
+  }
+  const t = computed?.totals;
+  const grandTotal = t?.grandTotal ?? 0n;
+
+  const children = await tx.execute<{ n: string }>(sql`SELECT count(*)::text AS n FROM invoices WHERE parent_invoice_id = ${parent.id}`);
+  const invoiceNumber = `${parent.invoiceNumber}/C${Number(children.rows[0].n) + 1}`;
+  const [child] = await tx
+    .insert(invoices)
+    .values({
+      invoiceNumber,
+      invoiceType: 'wholesale',
+      partyId,
+      parentInvoiceId: parent.id,
+      goldRateId: rate.id,
+      goldRatePerGram: rate.goldRatePerGram,
+      silverRatePerGram: rate.silverRatePerGram,
+      totalWeight: fromMilligrams(t?.totalWeightMg ?? 0n),
+      goldAmount: fromPaise(t?.goldAmount ?? 0n),
+      makingCharges: fromPaise(t?.makingCharges ?? 0n),
+      subtotal: fromPaise(t?.subtotal ?? 0n),
+      itemDiscount: fromPaise(t?.itemDiscount ?? 0n),
+      overallDiscount: '0',
+      discount: fromPaise(t?.discount ?? 0n),
+      gstRate: '0',
+      gstType: 'none',
+      gstAmount: '0',
+      grandTotal: fromPaise(grandTotal),
+      // The rupees are carried on the silver bill's balances, not as an ordinary unpaid bill.
+      amountPaid: fromPaise(grandTotal),
+      paymentStatus: 'paid',
+      notes: input.notes ?? null,
+      createdBy: input.userId,
+      invoiceDate: date,
+    })
+    .returning();
+
+  if (computed) {
+    await writeLines(tx, child, computed.lines, input.userId, 'outward');
+    if (grandTotal > 0n) {
+      await tx.insert(payments).values({
+        invoiceId: child.id,
+        amount: fromPaise(grandTotal),
+        paymentMethod: 'silver_account',
+        paymentReference: `Carried on bill ${parent.invoiceNumber}`,
+        paymentDate: date,
+        receivedBy: input.userId,
+      });
+    }
+    const pure = computed.lines.reduce((a, l) => a + (l.pure ?? 0n), 0n);
+    await addSilverEntry(tx, {
+      partyId,
+      invoiceId: child.id,
+      type: 'bill',
+      date,
+      grossWeight: fromMilligrams(t!.totalWeightMg),
+      amount: fromPaise(grandTotal),
+      silverRate: rate.silverRatePerGram,
+      pure,
+      notes: `Child bill ${invoiceNumber}`,
+      userId: input.userId,
+    });
+  }
+
+  for (const r of input.returns) {
+    if (toRate(r.rate) <= 0n) throw badRequest('no_silver_rate', 'Enter the silver rate for this return');
+    if (r.type === 'cash') {
+      await addSilverEntry(tx, {
+        partyId,
+        invoiceId: child.id,
+        type: 'cash',
+        date,
+        amount: fromPaise(toPaise(r.amount)),
+        silverRate: r.rate,
+        pure: pureFromCash(r.amount, r.rate),
+        notes: `Cash${r.method ? ` (${r.method})` : ''} - ${invoiceNumber}`,
+        userId: input.userId,
+      });
+    } else if (r.type === 'silver') {
+      const pure = pureFromGross(r.gross_weight, r.touch);
+      await addSilverEntry(tx, {
+        partyId,
+        invoiceId: child.id,
+        type: 'return',
+        date,
+        grossWeight: r.gross_weight,
+        touch: r.touch,
+        amount: fromPaise(valueOfPure(pure, r.rate)),
+        silverRate: r.rate,
+        pure,
+        notes: `Pure silver returned - ${invoiceNumber}`,
+        userId: input.userId,
+      });
+      await rawSilverInward(tx, r.gross_weight, partyId, child, input.userId, date);
+    } else {
+      const [product] = await tx.select().from(products).where(eq(products.id, r.product_id));
+      if (!product) throw notFound('Product');
+      if (product.stockUnit === 'gram') throw badRequest('sold_by_weight', 'Return silver by weight as a pure silver return');
+      const gross = totalWeight(product.weight, r.quantity);
+      const pure = pureFromGross(gross, r.touch);
+      await addSilverEntry(tx, {
+        partyId,
+        invoiceId: child.id,
+        type: 'product_return',
+        date,
+        grossWeight: gross,
+        touch: r.touch,
+        amount: fromPaise(valueOfPure(pure, r.rate)),
+        silverRate: r.rate,
+        pure,
+        pieces: r.quantity,
+        notes: `${product.productName} x ${r.quantity} returned - ${invoiceNumber}`,
+        userId: input.userId,
+      });
+      await incrementStock(tx, product.id, r.quantity);
+      await recordMovement(tx, {
+        productId: product.id,
+        movementType: 'returned',
+        quantity: r.quantity,
+        weight: gross,
+        fromPartyId: partyId,
+        referenceType: 'invoice',
+        referenceId: child.id,
+        movementDate: date,
+        createdBy: input.userId,
+        remarks: `Returned on child bill ${invoiceNumber}`,
+      });
+    }
+  }
+  return child;
+}
+
+/** Refuses to change a silver bill: payments, returns and corrections go on its own ledger instead. */
+async function assertNotSilverBill(tx: Tx, invoiceId: number) {
+  const [bill] = await tx
+    .select({ id: silverLedger.id })
+    .from(silverLedger)
+    .where(and(eq(silverLedger.invoiceId, invoiceId), eq(silverLedger.entryType, 'bill')));
+  const [child] = await tx
+    .select({ id: invoices.id })
+    .from(invoices)
+    .where(and(eq(invoices.id, invoiceId), sql`${invoices.parentInvoiceId} IS NOT NULL`));
+  if (bill || child) {
+    throw conflict(
+      'bill_locked',
+      'This silver bill cannot be changed. Add a payment, a pure silver return or an adjustment on the bill instead.',
+    );
+  }
+}
+
+/** Wholesale parties whose unpaid bill balances are carried in pure silver. */
+const SILVER_ACCOUNT_TYPES = ['shopkeeper', 'line_member'];
+
+/**
+ * Opens the pure-silver balance of a shopkeeper / line member bill (all silver lines):
+ *   original outstanding = sum of the lines' pure weight (weight x quantity x touch / 100)
+ *   less pure silver given in exchange on the bill (gross x touch / 100)        -> silver return receipt
+ *   less money paid with the bill, at the bill's silver rate (amount / rate)    -> payment receipt
+ * The rupees left unpaid are recorded on the bill as 'silver_account' (carried in pure silver), so they
+ * are not also counted as rupees outstanding. Returns the new amount paid on the bill.
+ */
+async function openSilverBill(
+  tx: Tx,
+  inv: { id: number; invoiceNumber: string; partyId: number | null; silverRatePerGram: string; invoiceDate: Date },
+  lines: Line[],
+  exchangeItems: { kind?: string; net_weight: string; touch: string; rate: string; amount: string }[],
+  paid: PaymentInput[],
+  grandTotal: bigint,
+  paidNow: bigint,
+  userId: number,
+): Promise<bigint> {
+  const partyId = inv.partyId!;
+  await lockParty(tx, partyId);
+  const billPure = lines.reduce((a, l) => a + (l.pure ?? 0n), 0n);
+  const billGross = lines.reduce((a, l) => a + l.calc.weightMg, 0n);
+  if (billPure <= 0n) return paidNow;
+  const date = inv.invoiceDate;
+  const silverIn = exchangeItems.filter((x) => x.kind === 'silver');
+  // Rupees billed = the bill before the silver exchange was taken off (that is credited below).
+  const exchangeValue = silverIn.reduce((a, e) => a + toPaise(e.amount), 0n);
+  await addSilverEntry(tx, {
+    partyId,
+    invoiceId: inv.id,
+    type: 'bill',
+    date,
+    grossWeight: fromMilligrams(billGross),
+    amount: fromPaise(grandTotal + exchangeValue),
+    silverRate: inv.silverRatePerGram,
+    pure: billPure,
+    notes: `Bill ${inv.invoiceNumber}`,
+    userId,
+  });
+  for (const e of silverIn) {
+    await addSilverEntry(tx, {
+      partyId,
+      invoiceId: inv.id,
+      type: 'return',
+      date,
+      grossWeight: e.net_weight,
+      touch: e.touch,
+      amount: fromPaise(toPaise(e.amount)),
+      silverRate: e.rate,
+      pure: pureFromGross(e.net_weight, e.touch),
+      notes: `Pure silver given with bill ${inv.invoiceNumber}`,
+      userId,
+    });
+    // The silver physically comes into the shop.
+    await rawSilverInward(tx, e.net_weight, partyId, inv, userId, date);
+  }
+  if (paid.length && toPaise(inv.silverRatePerGram) <= 0n) {
+    throw badRequest('no_silver_rate', "Set today's silver rate before taking a payment on a silver bill");
+  }
+  for (const p of paid) {
+    await addSilverEntry(tx, {
+      partyId,
+      invoiceId: inv.id,
+      type: 'cash',
+      date,
+      amount: fromPaise(toPaise(p.amount)),
+      silverRate: inv.silverRatePerGram,
+      pure: pureFromCash(p.amount, inv.silverRatePerGram),
+      notes: `Paid with bill ${inv.invoiceNumber} (${p.method})`,
+      userId,
+    });
+  }
+  const balance = grandTotal - paidNow;
+  if (balance <= 0n) return paidNow;
+  await tx.insert(payments).values({
+    invoiceId: inv.id,
+    amount: fromPaise(balance),
+    paymentMethod: 'silver_account',
+    paymentReference: `Carried on the bill's pure silver balance`,
+    paymentDate: date,
+    receivedBy: userId,
+  });
+  return grandTotal;
 }
 
 export interface UpdateInvoiceInput {
@@ -360,6 +744,8 @@ export async function updateInvoice(tx: Tx, id: number, input: UpdateInvoiceInpu
   const locked = await tx.execute<{ id: number }>(sql`SELECT id FROM invoices WHERE id = ${id} FOR UPDATE`);
   if (!locked.rows[0]) throw notFound('Invoice');
   const [invoice] = await tx.select().from(invoices).where(eq(invoices.id, id));
+  // A silver bill is kept exactly as created; corrections are adjustments on its ledger.
+  await assertNotSilverBill(tx, id);
 
   // Put back stock taken by the old lines.
   const oldItems = await tx.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, id));
@@ -435,6 +821,7 @@ export async function addPayment(tx: Tx, invoiceId: number, payment: PaymentInpu
   );
   const inv = locked.rows[0];
   if (!inv) throw notFound('Invoice');
+  await assertNotSilverBill(tx, invoiceId); // silver bills take payments on their own ledger
   const total = toPaise(inv.grand_total);
   const alreadyPaid = toPaise(inv.amount_paid);
   const amount = toPaise(payment.amount);
@@ -504,6 +891,54 @@ export async function getInvoiceDetail(db: DbOrTx, id: number) {
     .leftJoin(users, eq(users.id, payments.receivedBy))
     .where(eq(payments.invoiceId, id))
     .orderBy(desc(payments.paymentDate));
+  // Silver bills: parent / child links, the returns recorded on this bill (section B) and the
+  // balances of the whole group (the parent with all its child bills).
+  const rootId = inv.invoice.parentInvoiceId ?? id;
+  const [rootOpened] = await db
+    .select({ id: silverLedger.id })
+    .from(silverLedger)
+    .where(and(eq(silverLedger.invoiceId, rootId), eq(silverLedger.entryType, 'bill')));
+  let silverBill = null;
+  let parentInvoice = null;
+  let childInvoices: unknown[] = [];
+  let silverReturns: unknown[] = [];
+  if (rootOpened) {
+    const bal = await billBalance(db, rootId);
+    const own = await db.execute<{ taken_pure: string; taken_gross: string; original: string }>(sql`
+      SELECT COALESCE(sum(pure_weight) FILTER (WHERE entry_type = 'bill' AND invoice_id = ${id}), 0)::text AS taken_pure,
+             COALESCE(sum(gross_weight) FILTER (WHERE entry_type = 'bill' AND invoice_id = ${id}), 0)::text AS taken_gross,
+             COALESCE(sum(pure_weight) FILTER (WHERE entry_type = 'bill' AND invoice_id = ${rootId}), 0)::text AS original
+      FROM silver_ledger WHERE invoice_id IN (${id}, ${rootId})
+    `);
+    silverBill = {
+      original_pure: fromPureUnits(toPureUnits(own.rows[0].original)),
+      taken_pure: fromPureUnits(toPureUnits(own.rows[0].taken_pure)),
+      pure_credit: fromPureUnits(bal.credit),
+      pure_outstanding: fromPureUnits(bal.outstanding),
+      amount_outstanding: fromPaise(bal.amountOutstanding),
+    };
+    silverReturns = (
+      await db.execute(sql`
+        SELECT id, receipt_number, entry_type, entry_date, gross_weight, touch, pure_weight, amount, silver_rate, pieces, notes
+        FROM silver_ledger
+        WHERE invoice_id = ${id} AND entry_type IN ('cash', 'return', 'product_return')
+        ORDER BY entry_date, id
+      `)
+    ).rows;
+    if (inv.invoice.parentInvoiceId) {
+      const [p] = await db
+        .select({ id: invoices.id, invoiceNumber: invoices.invoiceNumber, invoiceDate: invoices.invoiceDate })
+        .from(invoices)
+        .where(eq(invoices.id, inv.invoice.parentInvoiceId));
+      parentInvoice = p ?? null;
+    } else {
+      childInvoices = await db
+        .select({ id: invoices.id, invoiceNumber: invoices.invoiceNumber, invoiceDate: invoices.invoiceDate })
+        .from(invoices)
+        .where(eq(invoices.parentInvoiceId, id))
+        .orderBy(asc(invoices.invoiceDate), asc(invoices.id));
+    }
+  }
   return {
     ...inv.invoice,
     customer: inv.customer?.id ? inv.customer : null,
@@ -511,5 +946,9 @@ export async function getInvoiceDetail(db: DbOrTx, id: number) {
     createdByName: inv.createdByName,
     items,
     payments: paymentRows,
+    silverBill,
+    parentInvoice,
+    childInvoices,
+    silverReturns,
   };
 }

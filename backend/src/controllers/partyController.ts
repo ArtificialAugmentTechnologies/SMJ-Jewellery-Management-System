@@ -41,7 +41,8 @@ export async function listParties(req: Request, res: Response) {
       COALESCE(ds.returned, 0)  AS stock_returned,
       COALESCE(ds.remaining, 0) AS stock_remaining,
       COALESCE(inv.total, 0)    AS sales_total,
-      COALESCE(inv.outstanding, 0) AS outstanding
+      COALESCE(inv.outstanding, 0) + COALESCE(sl.amount_outstanding, 0) AS outstanding,
+      COALESCE(sl.debit, 0) - COALESCE(sl.credit, 0) AS silver_outstanding
     FROM wholesale_parties p
     LEFT JOIN LATERAL (
       SELECT sum(i.quantity_issued) AS issued, sum(i.quantity_sold) AS sold,
@@ -54,6 +55,14 @@ export async function listParties(req: Request, res: Response) {
       SELECT sum(grand_total) AS total, sum(grand_total - amount_paid) AS outstanding
       FROM invoices WHERE party_id = p.id
     ) inv ON TRUE
+    LEFT JOIN LATERAL (
+      SELECT sum(pure_weight) FILTER (WHERE entry_type IN ('purchase', 'issue', 'bill', 'adjust_add')) AS debit,
+             sum(pure_weight) FILTER (WHERE entry_type NOT IN ('purchase', 'issue', 'bill', 'adjust_add')) AS credit,
+             -- Rupees owed on silver bills (billed − cash − value of silver returned).
+             sum(COALESCE(amount, 0)) FILTER (WHERE entry_type IN ('purchase', 'issue', 'bill', 'adjust_add'))
+               - COALESCE(sum(amount) FILTER (WHERE entry_type NOT IN ('purchase', 'issue', 'bill', 'adjust_add')), 0) AS amount_outstanding
+      FROM silver_ledger WHERE party_id = p.id
+    ) sl ON TRUE
     WHERE ${sql.join(filters, sql` AND `)}
     ORDER BY p.name
   `);
@@ -78,7 +87,11 @@ export async function getParty(req: Request, res: Response) {
     SELECT count(*) AS invoice_count,
            COALESCE(sum(grand_total), 0) AS sales_total,
            COALESCE(sum(amount_paid), 0) AS paid_total,
-           COALESCE(sum(grand_total - amount_paid), 0) AS outstanding
+           COALESCE(sum(grand_total - amount_paid), 0)
+             -- plus rupees owed on silver bills (billed − cash − value of silver returned)
+             + (SELECT COALESCE(sum(amount) FILTER (WHERE entry_type IN ('purchase', 'issue', 'bill', 'adjust_add')), 0)
+                 - COALESCE(sum(amount) FILTER (WHERE entry_type NOT IN ('purchase', 'issue', 'bill', 'adjust_add')), 0)
+                FROM silver_ledger WHERE party_id = ${id}) AS outstanding
     FROM invoices WHERE party_id = ${id}
   `);
   const invoiceRows = await db.execute(sql`

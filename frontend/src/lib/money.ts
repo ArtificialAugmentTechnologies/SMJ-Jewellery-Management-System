@@ -16,6 +16,8 @@ function toScaled(value: string | number, scale: number): bigint {
 
 export const toPaise = (v: string | number) => toScaled(v, 2);
 export const toMg = (v: string | number) => toScaled(v, 3);
+/** Silver rate per gram with 5 decimals (a per-kg rate / 1000 kept exact). */
+export const toRate = (v: string | number) => toScaled(v, 5);
 export const paiseToNumber = (p: bigint) => Number(p) / 100;
 
 /** Exact paise -> "1234.50" string for sending to the API. */

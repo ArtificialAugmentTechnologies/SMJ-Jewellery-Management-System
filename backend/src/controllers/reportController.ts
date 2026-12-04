@@ -74,6 +74,7 @@ const reports: Record<string, (q: Q) => SQL> = {
       SELECT i.invoice_number, i.invoice_type, i.invoice_date,
              COALESCE(c.name, p.name) AS name,
              COALESCE(c.mobile_number, p.mobile_number) AS mobile_number,
+             p.party_type,
              i.grand_total, i.amount_paid, (i.grand_total - i.amount_paid) AS balance, i.payment_status
       FROM invoices i
       LEFT JOIN customers c ON c.id = i.customer_id
@@ -81,43 +82,131 @@ const reports: Record<string, (q: Q) => SQL> = {
       WHERE ${and(f)}
       ORDER BY i.invoice_date`;
   },
+
+  // Pure-silver balance per shopkeeper / line member, from entries up to the "to" date.
+  'silver-balance': (q) => {
+    const f = dateRange(sql`l.entry_date`, { ...q, from: undefined });
+    return sql`
+      SELECT p.name, p.mobile_number, p.party_type,
+             COALESCE(sum(l.gross_weight) FILTER (WHERE l.entry_type IN ('purchase', 'issue', 'bill', 'adjust_add')), 0) AS gross_given,
+             COALESCE(sum(l.pure_weight)  FILTER (WHERE l.entry_type IN ('purchase', 'issue', 'bill', 'adjust_add')), 0) AS pure_given,
+             COALESCE(sum(l.gross_weight) FILTER (WHERE l.entry_type IN ('return', 'product_return')), 0) AS gross_received,
+             COALESCE(sum(l.amount)       FILTER (WHERE l.entry_type = 'cash'), 0) AS cash_received,
+             COALESCE(sum(l.pure_weight)  FILTER (WHERE l.entry_type NOT IN ('purchase', 'issue', 'bill', 'adjust_add')), 0) AS pure_received,
+             COALESCE(sum(l.pure_weight)  FILTER (WHERE l.entry_type IN ('purchase', 'issue', 'bill', 'adjust_add')), 0)
+               - COALESCE(sum(l.pure_weight) FILTER (WHERE l.entry_type NOT IN ('purchase', 'issue', 'bill', 'adjust_add')), 0) AS pure_outstanding
+      FROM silver_ledger l JOIN wholesale_parties p ON p.id = l.party_id
+      WHERE ${and(f)}
+      GROUP BY p.id
+      ORDER BY pure_outstanding DESC, p.name`;
+  },
+
+  // Every silver account entry in the period, date-wise, with the working behind it.
+  'silver-ledger': (q) => {
+    const f = dateRange(sql`l.entry_date`, q);
+    return sql`
+      SELECT l.entry_date, p.name, p.party_type, l.entry_type,
+             l.gross_weight, l.touch, l.amount, l.silver_rate,
+             CASE WHEN l.entry_type IN ('purchase', 'issue', 'bill', 'adjust_add') THEN l.pure_weight END AS pure_given,
+             CASE WHEN l.entry_type NOT IN ('purchase', 'issue', 'bill', 'adjust_add') THEN l.pure_weight END AS pure_received,
+             l.pieces, l.notes
+      FROM silver_ledger l JOIN wholesale_parties p ON p.id = l.party_id
+      WHERE ${and(f)}
+      ORDER BY l.entry_date, l.id`;
+  },
+
+  // Final settlement receipts (Nil bills).
+  settlements: (q) => {
+    const f = dateRange(sql`s.settled_at`, q);
+    return sql`
+      SELECT s.receipt_number, s.settled_at, p.name, p.mobile_number, p.party_type,
+             (s.summary->'money'->>'total')::numeric AS grand_total,
+             (s.summary->'money'->>'paid')::numeric AS amount_paid,
+             (s.summary->'silver'->>'pure_debit')::numeric AS pure_given,
+             (s.summary->'silver'->>'pure_credit')::numeric AS pure_received
+      FROM wholesale_settlements s JOIN wholesale_parties p ON p.id = s.party_id
+      WHERE ${and(f)}
+      ORDER BY s.settled_at DESC`;
+  },
 };
 
+/**
+ * Per-invoice figures the sales reports need. A wholesale bill's unpaid part is
+ * "paid" into the customer's silver account (payment_method = 'silver_account');
+ * that is not money received, so it is split out of amount_paid.
+ */
+const INVOICE_FIGURES = sql`
+  (SELECT COALESCE(sum(pm.amount), 0) FROM payments pm
+    WHERE pm.invoice_id = i.id AND pm.payment_method = 'silver_account') AS to_silver,
+  (SELECT COALESCE(sum(ii.pure_weight), 0) FROM invoice_items ii WHERE ii.invoice_id = i.id) AS pure_w`;
+
 function salesByPeriod(unit: 'day' | 'month', q: Q) {
-  const f = dateRange(sql`invoice_date`, q);
-  if (q.type) f.push(sql`invoice_type = ${q.type}`);
+  const f = dateRange(sql`i.invoice_date`, q);
+  if (q.type) f.push(sql`i.invoice_type = ${q.type}`);
   // Group in Indian Standard Time so "daily" matches the shop's business day.
-  const period = sql.raw(`to_char(date_trunc('${unit}', invoice_date AT TIME ZONE 'Asia/Kolkata'), '${unit === 'day' ? 'YYYY-MM-DD' : 'YYYY-MM'}')`);
+  const period = sql.raw(`to_char(date_trunc('${unit}', x.invoice_date AT TIME ZONE 'Asia/Kolkata'), '${unit === 'day' ? 'YYYY-MM-DD' : 'YYYY-MM'}')`);
+  // Retail / wholesale split only when both kinds are in the report; pure silver only for wholesale.
+  const split = q.type
+    ? sql``
+    : sql`COALESCE(sum(x.grand_total) FILTER (WHERE x.invoice_type = 'retail'), 0) AS retail_total,
+          COALESCE(sum(x.grand_total) FILTER (WHERE x.invoice_type = 'wholesale'), 0) AS wholesale_total,`;
+  const silver =
+    q.type === 'retail'
+      ? sql``
+      : sql`sum(x.pure_w) AS pure_weight,`;
+  const toSilver = q.type === 'retail' ? sql`` : sql`, sum(x.to_silver) AS to_silver_account`;
   return sql`
+    WITH x AS (
+      SELECT i.*, ${INVOICE_FIGURES},
+             COALESCE(c.name, p.name, '—') AS person
+      FROM invoices i
+      LEFT JOIN customers c ON c.id = i.customer_id
+      LEFT JOIN wholesale_parties p ON p.id = i.party_id
+      WHERE ${and(f)}
+    )
     SELECT ${period} AS period,
+           x.person AS name,
+           string_agg(x.invoice_number, ', ' ORDER BY x.invoice_date) AS invoice_numbers,
+           -- Bills behind the row, so the page can link the name to them (not exported).
+           json_agg(json_build_object('id', x.id, 'number', x.invoice_number) ORDER BY x.invoice_date) AS bill_refs,
            count(*) AS invoices,
-           COALESCE(sum(grand_total) FILTER (WHERE invoice_type = 'retail'), 0) AS retail_total,
-           COALESCE(sum(grand_total) FILTER (WHERE invoice_type = 'wholesale'), 0) AS wholesale_total,
-           sum(total_weight) AS total_weight,
-           sum(discount) AS discount,
-           sum(gst_amount) AS gst_amount,
-           sum(grand_total) AS grand_total,
-           sum(amount_paid) AS amount_paid
-    FROM invoices
-    WHERE ${and(f)}
-    GROUP BY 1
-    ORDER BY 1 DESC`;
+           ${split}
+           sum(x.total_weight) AS total_weight,
+           ${silver}
+           sum(x.discount) AS discount,
+           sum(x.gst_amount) AS gst_amount,
+           sum(x.grand_total) AS grand_total,
+           sum(x.amount_paid - x.to_silver) AS amount_paid
+           ${toSilver},
+           sum(x.grand_total - x.amount_paid) AS balance
+    FROM x
+    GROUP BY 1, 2
+    ORDER BY 1 DESC, 2`;
 }
 
 function invoiceRegister(q: Q) {
   const f = dateRange(sql`i.invoice_date`, q);
   f.push(sql`i.invoice_type = ${q.type!}`);
+  const wholesale = q.type === 'wholesale';
   return sql`
-    SELECT i.invoice_number, i.invoice_date,
+    WITH x AS (
+      SELECT i.*, ${INVOICE_FIGURES}
+      FROM invoices i
+      WHERE ${and(f)}
+    )
+    SELECT x.invoice_number, x.invoice_date,
            COALESCE(c.name, p.name) AS name,
            COALESCE(c.mobile_number, p.mobile_number) AS mobile_number,
-           i.total_weight, i.gold_amount, i.making_charges, i.discount, i.gst_amount, i.grand_total,
-           i.amount_paid, i.payment_status
-    FROM invoices i
-    LEFT JOIN customers c ON c.id = i.customer_id
-    LEFT JOIN wholesale_parties p ON p.id = i.party_id
-    WHERE ${and(f)}
-    ORDER BY i.invoice_date DESC`;
+           x.total_weight, ${wholesale ? sql`x.pure_w AS pure_weight,` : sql``}
+           x.gold_amount, x.making_charges, x.discount, x.gst_amount, x.grand_total,
+           (x.amount_paid - x.to_silver) AS amount_paid,
+           ${wholesale ? sql`x.to_silver AS to_silver_account,` : sql``}
+           (x.grand_total - x.amount_paid) AS balance,
+           x.payment_status
+    FROM x
+    LEFT JOIN customers c ON c.id = x.customer_id
+    LEFT JOIN wholesale_parties p ON p.id = x.party_id
+    ORDER BY x.invoice_date DESC`;
 }
 
 function movementReport(type: 'inward' | 'outward' | 'returned', q: Q) {

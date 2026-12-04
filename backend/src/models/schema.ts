@@ -13,10 +13,12 @@ import {
   timestamp,
   jsonb,
   smallint,
+  type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
 
 /** One old item taken in exchange, as stored on the invoice. */
 export interface ExchangeItemRow {
+  kind?: 'item' | 'silver';
   item_name: string;
   category?: string | null;
   metal?: string | null;
@@ -98,6 +100,8 @@ export const invoices = pgTable('invoices', {
   invoiceNumber: varchar('invoice_number', { length: 30 }).notNull().unique(),
   customerId: integer('customer_id').references(() => customers.id),
   partyId: integer('party_id').references(() => wholesaleParties.id),
+  /** Child bill: the parent silver bill it belongs to. */
+  parentInvoiceId: integer('parent_invoice_id').references((): AnyPgColumn => invoices.id),
   invoiceType: varchar('invoice_type', { length: 10 }).notNull(),
   invoiceDate: ts('invoice_date').notNull().defaultNow(),
   goldRateId: integer('gold_rate_id').references(() => goldRates.id),
@@ -142,6 +146,9 @@ export const invoiceItems = pgTable('invoice_items', {
   makingCharges: numeric('making_charges', { precision: 14, scale: 2 }).notNull().default('0'),
   discount: numeric('discount', { precision: 14, scale: 2 }).notNull().default('0'),
   totalAmount: numeric('total_amount', { precision: 14, scale: 2 }).notNull(),
+  /** Silver bills: purity % of the line and its pure weight (weight x quantity x touch / 100, grams). */
+  touch: numeric('touch', { precision: 5, scale: 2 }),
+  pureWeight: numeric('pure_weight', { precision: 14, scale: 4 }),
 });
 
 export const wholesaleDistributions = pgTable('wholesale_distributions', {
@@ -170,8 +177,52 @@ export const wholesaleDistributionItems = pgTable('wholesale_distribution_items'
   quantitySold: integer('quantity_sold').notNull().default(0),
   quantityReturned: integer('quantity_returned').notNull().default(0),
   weight: numeric('weight', { precision: 12, scale: 3 }).notNull().default('0'),
+  /** Purity % of the issued pieces; pureWeight = weight x touch / 100 (grams). */
+  touch: numeric('touch', { precision: 5, scale: 2 }),
+  pureWeight: numeric('pure_weight', { precision: 14, scale: 4 }),
   createdAt: ts('created_at').notNull().defaultNow(),
   updatedAt: ts('updated_at').notNull().defaultNow(),
+});
+
+export const SILVER_ENTRY_TYPES = ['purchase', 'issue', 'bill', 'adjust_add', 'cash', 'return', 'product_return', 'adjust_less'] as const;
+export type SilverEntryType = (typeof SILVER_ENTRY_TYPES)[number];
+/** Entries that add to what the party owes; the others reduce it. */
+export const SILVER_DEBITS: readonly SilverEntryType[] = ['purchase', 'issue', 'bill', 'adjust_add'];
+
+/** Pure-silver account of a wholesale party (kept apart from the money ledger). Weights in grams. */
+export const silverLedger = pgTable('silver_ledger', {
+  id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
+  partyId: integer('party_id').notNull().references(() => wholesaleParties.id),
+  entryType: varchar('entry_type', { length: 20 }).notNull(),
+  entryDate: ts('entry_date').notNull().defaultNow(),
+  grossWeight: numeric('gross_weight', { precision: 14, scale: 3 }),
+  touch: numeric('touch', { precision: 5, scale: 2 }),
+  amount: numeric('amount', { precision: 14, scale: 2 }),
+  /** Rs per gram, 5 decimals (a per-kg rate / 1000 kept exact). */
+  silverRate: numeric('silver_rate', { precision: 16, scale: 5 }),
+  pureWeight: numeric('pure_weight', { precision: 14, scale: 4 }).notNull(),
+  distributionId: integer('distribution_id').references(() => wholesaleDistributions.id),
+  /** 'bill' entries: the wholesale bill whose unpaid balance was moved here. */
+  invoiceId: integer('invoice_id').references(() => invoices.id),
+  pieces: integer('pieces'),
+  notes: text('notes'),
+  clientRef: varchar('client_ref', { length: 64 }).unique(),
+  /** Payment / silver return / adjustment receipt number, e.g. SMJ-PR-2026-00001. */
+  receiptNumber: varchar('receipt_number', { length: 30 }).unique(),
+  createdBy: integer('created_by').references(() => users.id),
+  createdAt: ts('created_at').notNull().defaultNow(),
+});
+
+/** Final "Nil bill" for a wholesale party: a snapshot taken when everything is cleared. */
+export const wholesaleSettlements = pgTable('wholesale_settlements', {
+  id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
+  receiptNumber: varchar('receipt_number', { length: 30 }).notNull().unique(),
+  partyId: integer('party_id').notNull().references(() => wholesaleParties.id),
+  settledAt: ts('settled_at').notNull().defaultNow(),
+  summary: jsonb('summary').notNull(),
+  notes: text('notes'),
+  createdBy: integer('created_by').references(() => users.id),
+  createdAt: ts('created_at').notNull().defaultNow(),
 });
 
 export const stockMovements = pgTable('stock_movements', {
@@ -215,7 +266,8 @@ export const storeSettings = pgTable('store_settings', {
   updatedAt: ts('updated_at').notNull().defaultNow(),
 });
 
-export const CATEGORIES = ['Tumbler', 'Chain', 'Anklet', 'Ring'] as const;
+/** Bullion = raw silver (or gold) kept and traded by weight. */
+export const CATEGORIES = ['Tumbler', 'Chain', 'Anklet', 'Ring', 'Bullion'] as const;
 export const METALS = ['gold', 'silver'] as const;
 export const PARTY_TYPES = ['party', 'shopkeeper', 'line_member'] as const;
 export const USER_ROLES = ['admin', 'staff', 'party', 'shopkeeper', 'line_member'] as const;

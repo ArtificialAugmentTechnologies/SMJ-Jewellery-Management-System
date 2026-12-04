@@ -7,9 +7,11 @@ import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { dateInputToIso, formatDateTime, formatInt, formatWeight, num, toDateTimeInput } from '../lib/format';
 import { downloadCsv } from '../lib/exporters';
+import { formatGrams, pureFromGross, pureToGrams } from '../lib/silver';
 import { CATEGORIES, METALS, STOCK_UNITS, byWeight, type Category, type Metal, type Movement, type MovementType, type Party, type Product, type StockUnit } from '../lib/types';
 import { Alert, Button, Card, CardHeader, DataTable, Input, PageHeader, Select, StatCard, Tabs, Textarea } from '../components/ui';
 import { MovementBadge } from '../components/badges';
+import { FEATURES } from '../lib/features';
 
 type Tab = 'history' | 'inward' | 'outward';
 
@@ -36,7 +38,9 @@ export default function StockPage() {
   const { mode } = useMode();
   const retail = mode === 'retail';
   const requested = (params.get('tab') as Tab) || (isAdmin ? 'inward' : 'history');
-  const tab: Tab = retail && requested === 'outward' ? 'inward' : requested;
+  // Stock Outward (issuing stock to parties) is part of stock distributions.
+  const outwardOn = !retail && FEATURES.stockDistribution;
+  const tab: Tab = !outwardOn && requested === 'outward' ? 'inward' : requested;
   const historyType = params.get('type') ?? '';
   const [version, setVersion] = useState(0);
   const { data: s } = useAsync(
@@ -59,7 +63,7 @@ export default function StockPage() {
           {!retail && (
             <>
               <StatCard label={t('stock.returned')} value={formatInt(s.returned)} sub={formatWeight(s.returned_weight)} icon={RotateCcw} tone="slate" to="/stock?tab=history&type=returned" action={t('dashboard.viewAll')} />
-              <StatCard label={t('stock.withParties')} value={formatInt(s.with_parties)} icon={Users} tone="rose" to="/wholesale" action={t('dashboard.viewAll')} />
+              {FEATURES.stockDistribution && <StatCard label={t('stock.withParties')} value={formatInt(s.with_parties)} icon={Users} tone="rose" to="/wholesale" action={t('dashboard.viewAll')} />}
             </>
           )}
         </section>
@@ -71,14 +75,14 @@ export default function StockPage() {
           ...(isAdmin
             ? [
                 { key: 'inward' as const, label: t('stock.inward'), icon: PackagePlus },
-                ...(retail ? [] : [{ key: 'outward' as const, label: t('stock.outward'), icon: PackageMinus }]),
+                ...(outwardOn ? [{ key: 'outward' as const, label: t('stock.outward'), icon: PackageMinus }] : []),
               ]
             : []),
           { key: 'history', label: t('stock.history'), icon: History },
         ]}
       />
       {tab === 'inward' && isAdmin && <InwardForm onSaved={bump} />}
-      {tab === 'outward' && isAdmin && !retail && <OutwardForm onSaved={bump} preselectParty={Number(params.get('party')) || null} />}
+      {tab === 'outward' && isAdmin && outwardOn && <OutwardForm onSaved={bump} preselectParty={Number(params.get('party')) || null} />}
       {tab === 'history' && <MovementHistory key={`${historyType}-${mode}`} version={version} initialType={historyType} retail={retail} />}
       {s && tab === 'history' && s.byCategory.length > 0 && (
         <Card className="mt-5">
@@ -269,7 +273,8 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
   const { data: parties } = useAsync(() => api.get<{ data: Party[] }>('/wholesale/parties', { active: 'true' }).then((r) => r.data), []);
   const [partyId, setPartyId] = useState(preselectParty ? String(preselectParty) : '');
   const [lineMemberId, setLineMemberId] = useState('');
-  const [lines, setLines] = useState([{ product_id: '', quantity: '' }]);
+  // touch: purity % of the pieces; when given, their pure weight is added to the party's silver account.
+  const [lines, setLines] = useState([{ product_id: '', quantity: '', touch: '' }]);
   const [date, setDate] = useState(toDateTimeInput());
   const [purpose, setPurpose] = useState('');
   const [receivedBy, setReceivedBy] = useState('');
@@ -284,6 +289,12 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
     return null;
   });
   const duplicate = new Set(lines.map((l) => l.product_id).filter(Boolean)).size !== lines.filter((l) => l.product_id).length;
+  const touchErrors = lines.map((l) => (l.touch && !(Number(l.touch) > 0 && Number(l.touch) <= 100) ? t('exchange.touchInvalid') : null));
+  // Pure weight of the lines with a touch: pieces x weight per piece x touch / 100.
+  const pureTotal = lines.reduce((a, l) => {
+    const p = products?.find((x) => x.id === Number(l.product_id));
+    return a + (p && l.touch ? pureToGrams(pureFromGross(String(num(p.weight) * num(l.quantity)), l.touch)) : 0);
+  }, 0);
   const totalWeight = lines.reduce((a, l) => {
     const p = products?.find((x) => x.id === Number(l.product_id));
     return a + (p ? num(p.weight) * num(l.quantity) : 0);
@@ -291,13 +302,15 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
 
   async function submit(e: FormEvent) {
     e.preventDefault();
-    if (lineErrors.some(Boolean) || duplicate) return;
+    if (lineErrors.some(Boolean) || touchErrors.some(Boolean) || duplicate) return;
     setSaving(true);
     try {
       const r = await api.post<{ data: { id: number } }>('/stock/outward', {
         party_id: Number(partyId),
         line_member_id: lineMemberId ? Number(lineMemberId) : null,
-        items: lines.filter((l) => l.product_id && Number(l.quantity) > 0).map((l) => ({ product_id: Number(l.product_id), quantity: Number(l.quantity) })),
+        items: lines
+          .filter((l) => l.product_id && Number(l.quantity) > 0)
+          .map((l) => ({ product_id: Number(l.product_id), quantity: Number(l.quantity), touch: l.touch || null })),
         distribution_date: new Date(date).toISOString(),
         purpose: purpose || null,
         received_by: receivedBy || null,
@@ -341,7 +354,7 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
 
         <div className="space-y-2">
           {lines.map((l, i) => (
-            <div key={i} className="grid grid-cols-[1fr_110px_auto] items-start gap-2">
+            <div key={i} className="grid grid-cols-[1fr_90px_90px_auto] items-start gap-2">
               <Select
                 label={i === 0 ? t('stock.product') : undefined}
                 aria-label={t('stock.product')}
@@ -365,6 +378,18 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
                 onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, quantity: e.target.value } : x)))}
                 error={lineErrors[i]}
               />
+              <Input
+                label={i === 0 ? t('silver.touchShort') : undefined}
+                aria-label={t('silver.touch')}
+                type="number"
+                min="0"
+                max="100"
+                step="0.01"
+                placeholder="—"
+                value={l.touch}
+                onChange={(e) => setLines(lines.map((x, j) => (j === i ? { ...x, touch: e.target.value } : x)))}
+                error={touchErrors[i]}
+              />
               <button
                 type="button"
                 onClick={() => setLines(lines.length > 1 ? lines.filter((_, j) => j !== i) : lines)}
@@ -376,7 +401,7 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
             </div>
           ))}
           {duplicate && <Alert tone="error">{t('errors.duplicate_product')}</Alert>}
-          <Button variant="ghost" size="sm" icon={Plus} onClick={() => setLines([...lines, { product_id: '', quantity: '' }])}>
+          <Button variant="ghost" size="sm" icon={Plus} onClick={() => setLines([...lines, { product_id: '', quantity: '', touch: lines[lines.length - 1]?.touch ?? '' }])}>
             {t('stock.addLine')}
           </Button>
         </div>
@@ -389,9 +414,10 @@ function OutwardForm({ onSaved, preselectParty }: { onSaved: () => void; presele
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="tabular text-sm text-muted">
-            {t('totals.totalWeight')}: {formatWeight(totalWeight)} · {lines.reduce((a, l) => a + num(l.quantity), 0)} {t('common.pieces')}
+            {t('silver.physicalWeight')}: {formatWeight(totalWeight)} · {lines.reduce((a, l) => a + num(l.quantity), 0)} {t('common.pieces')}
+            {pureTotal > 0 ? ` · ${t('silver.pureWeight')}: ${formatGrams(pureTotal)}` : ''}
           </p>
-          <Button type="submit" icon={PackageMinus} loading={saving} disabled={!partyId || lineErrors.some(Boolean) || duplicate}>
+          <Button type="submit" icon={PackageMinus} loading={saving} disabled={!partyId || lineErrors.some(Boolean) || touchErrors.some(Boolean) || duplicate}>
             {t('wholesale.issueStock')}
           </Button>
         </div>

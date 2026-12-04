@@ -1,7 +1,7 @@
 /**
  * Applies pending SQL migrations from backend/migrations in filename order.
  * Applied versions are tracked in smj_meta.schema_migrations (a separate schema,
- * so the public schema contains only the 12 application tables).
+ * so the public schema contains only the 14 application tables).
  *
  *   npm run db:migrate
  */

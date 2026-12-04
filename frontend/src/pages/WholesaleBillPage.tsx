@@ -46,7 +46,7 @@ export default function WholesaleBillPage() {
           key={billKey}
           type="wholesale"
           owner={owner}
-          ownerStepLabel={t('stock.party')}
+          ownerStepLabel={t('retail.steps.customer')}
           ownerCard={
             <Card className="flex flex-wrap items-center justify-between gap-3 !py-3">
               <div>

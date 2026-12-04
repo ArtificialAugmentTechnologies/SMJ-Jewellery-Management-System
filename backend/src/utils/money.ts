@@ -28,6 +28,8 @@ function fromScaled(value: bigint, scale: number): string {
 
 export const toPaise = (v: string | number) => toScaled(v, 2);
 export const fromPaise = (v: bigint) => fromScaled(v, 2);
+/** Silver rate per gram with 5 decimals (a per-kg rate / 1000 kept exact). */
+export const toRate = (v: string | number) => toScaled(v, 5);
 export const toMilligrams = (v: string | number) => toScaled(v, 3);
 export const fromMilligrams = (v: bigint) => fromScaled(v, 3);
 

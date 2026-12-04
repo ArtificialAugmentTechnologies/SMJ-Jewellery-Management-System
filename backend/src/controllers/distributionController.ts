@@ -11,6 +11,9 @@ import {
 } from '../models/schema.js';
 import { decrementStock, incrementStock, recordMovement, totalWeight } from '../services/stockService.js';
 import { badRequest, notFound } from '../utils/errors.js';
+import { fromMilligrams, toMilligrams } from '../utils/money.js';
+import { fromPureUnits, pureFromGross } from '../utils/silver.js';
+import { addSilverEntry, lockParty } from '../services/silverService.js';
 
 const issueSchema = z.object({
   party_id: z.coerce.number().int().positive(),
@@ -20,6 +23,8 @@ const issueSchema = z.object({
       z.object({
         product_id: z.coerce.number().int().positive(),
         quantity: v.int(1, 100_000),
+        /** Purity % of these pieces. When given, their pure weight is added to the party's silver account. */
+        touch: v.decimal(2, { positive: true, max: 100 }).optional().nullable(),
       }),
     )
     .min(1, 'Add at least one product'),
@@ -40,6 +45,7 @@ export async function issueDistribution(req: Request, res: Response) {
     throw badRequest('duplicate_product', 'Each product can appear only once per distribution');
   }
   const id = await getDb().transaction(async (tx) => {
+    await lockParty(tx, body.party_id); // the silver account may change below
     const [party] = await tx.select().from(wholesaleParties).where(eq(wholesaleParties.id, body.party_id));
     if (!party) throw notFound('Party');
     if (!party.isActive) throw badRequest('party_inactive', 'This wholesale party is inactive');
@@ -69,13 +75,31 @@ export async function issueDistribution(req: Request, res: Response) {
         throw badRequest('sold_by_weight', `"${unit.name}" is sold by weight and can't be distributed in pieces. Bill it instead.`);
       }
       const product = await decrementStock(tx, item.product_id, item.quantity);
+      // Gross = pieces x weight per piece; pure = gross x touch / 100.
       const weight = totalWeight(product.weight, item.quantity);
+      const pure = item.touch ? pureFromGross(weight, item.touch) : null;
       await tx.insert(wholesaleDistributionItems).values({
         distributionId: dist.id,
         productId: item.product_id,
         quantityIssued: item.quantity,
         weight,
+        touch: item.touch ?? null,
+        pureWeight: pure !== null ? fromPureUnits(pure) : null,
       });
+      if (pure !== null && pure > 0n) {
+        await addSilverEntry(tx, {
+          partyId: party.id,
+          type: 'issue',
+          date,
+          grossWeight: weight,
+          touch: item.touch!,
+          pure,
+          distributionId: dist.id,
+          pieces: item.quantity,
+          notes: `${product.productName} x ${item.quantity}`,
+          userId: req.user!.id,
+        });
+      }
       await recordMovement(tx, {
         productId: item.product_id,
         movementType: 'outward',
@@ -127,6 +151,7 @@ export async function settleDistribution(req: Request, res: Response) {
     );
     const dist = locked.rows[0];
     if (!dist) throw notFound('Distribution');
+    await lockParty(tx, dist.party_id); // returned pieces are credited to the silver account
     const date = body.date ?? new Date();
     const itemIds = body.items.map((i) => i.item_id);
     const rows = await tx
@@ -173,6 +198,22 @@ export async function settleDistribution(req: Request, res: Response) {
       if (change.returned > 0) {
         anyReturn = true;
         await incrementStock(tx, row.productId, change.returned);
+        if (row.touch) {
+          // Same per-piece weight and touch as when issued: returned pieces come off the silver balance.
+          const gross = fromMilligrams((toMilligrams(row.weight) / BigInt(row.quantityIssued)) * BigInt(change.returned));
+          await addSilverEntry(tx, {
+            partyId: dist.party_id,
+            type: 'product_return',
+            date,
+            grossWeight: gross,
+            touch: row.touch,
+            pure: pureFromGross(gross, row.touch),
+            distributionId: id,
+            pieces: change.returned,
+            notes: `${product.productName} x ${change.returned} returned`,
+            userId: req.user!.id,
+          });
+        }
         await recordMovement(tx, {
           productId: row.productId,
           movementType: 'returned',
@@ -230,6 +271,8 @@ async function distributionDetail(id: number) {
       quantityReturned: wholesaleDistributionItems.quantityReturned,
       remaining: sql<number>`${wholesaleDistributionItems.quantityIssued} - ${wholesaleDistributionItems.quantitySold} - ${wholesaleDistributionItems.quantityReturned}`.mapWith(Number),
       weight: wholesaleDistributionItems.weight,
+      touch: wholesaleDistributionItems.touch,
+      pureWeight: wholesaleDistributionItems.pureWeight,
     })
     .from(wholesaleDistributionItems)
     .innerJoin(products, eq(products.id, wholesaleDistributionItems.productId))
@@ -271,7 +314,8 @@ export async function listDistributions(req: Request, res: Response) {
            COALESCE(sum(i.quantity_sold), 0) AS total_sold,
            COALESCE(sum(i.quantity_returned), 0) AS total_returned,
            COALESCE(sum(i.quantity_issued - i.quantity_sold - i.quantity_returned), 0) AS total_remaining,
-           COALESCE(sum(i.weight), 0) AS total_weight
+           COALESCE(sum(i.weight), 0) AS total_weight,
+           sum(i.pure_weight) AS total_pure_weight
     FROM wholesale_distributions d
     JOIN wholesale_parties p ON p.id = d.party_id
     LEFT JOIN wholesale_parties lm ON lm.id = d.line_member_id

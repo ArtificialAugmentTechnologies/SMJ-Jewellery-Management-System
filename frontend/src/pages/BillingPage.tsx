@@ -216,19 +216,30 @@ export function InvoicePage() {
         <Button variant="secondary" icon={Download} onClick={() => downloadInvoicePdf(inv)}>
           {t('common.downloadPdf')}
         </Button>
-        {balance > 0 && (
-          <Button
-            variant="outline"
-            icon={Wallet}
-            onClick={() => {
-              setAmount(balance.toFixed(2));
-              setPayOpen(true);
-            }}
-          >
-            {t('payment.record')}
+        {/* Silver bill: never edited; payments, silver returns and adjustments go on its own account. */}
+        {inv.silverBill ? (
+          <Button variant="outline" icon={Wallet} onClick={() => navigate(`/wholesale/bills/${inv.id}`)}>
+            {t('billAccount.open')}
           </Button>
+        ) : (
+          balance > 0 && (
+            <Button
+              variant="outline"
+              icon={Wallet}
+              onClick={() => {
+                setAmount(balance.toFixed(2));
+                setPayOpen(true);
+              }}
+            >
+              {t('payment.record')}
+            </Button>
+          )
         )}
-        {isAdmin ? (
+        {inv.silverBill ? (
+          <span className="ml-auto flex items-center gap-1.5 text-xs text-muted">
+            <Lock className="h-3.5 w-3.5" /> {t('billAccount.locked')}
+          </span>
+        ) : isAdmin ? (
           <Button variant="outline" icon={Pencil} onClick={() => navigate(`/billing/${inv.id}/edit`)}>
             {t('retail.editBill')}
           </Button>
@@ -308,7 +319,7 @@ export function InvoiceEditPage() {
       <BillingFlow
         type={inv.invoiceType}
         owner={{ ...owner, address: inv.party?.address ?? null, partyType: inv.party?.partyType }}
-        ownerStepLabel={inv.invoiceType === 'retail' ? t('retail.steps.customer') : t('stock.party')}
+        ownerStepLabel={t('retail.steps.customer')}
         ownerCard={
           <Card className="flex flex-wrap items-center justify-between gap-2">
             <div>

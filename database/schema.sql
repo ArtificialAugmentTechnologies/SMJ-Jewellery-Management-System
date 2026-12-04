@@ -6,10 +6,11 @@
 -- backend/migrations/*.sql build the same schema step by step and are applied by
 -- `npm run db:migrate`; the test-suite checks that both produce identical structures.
 --
--- 12 tables in schema "public":
+-- 14 tables in schema "public":
 --   users, customers, gold_rates, products, invoices, invoice_items,
 --   wholesale_parties, stock_movements, wholesale_distributions,
---   wholesale_distribution_items, payments, store_settings
+--   wholesale_distribution_items, payments, store_settings,
+--   silver_ledger, wholesale_settlements
 --
 -- Conventions: NUMERIC for money / weight, TIMESTAMPTZ for timestamps,
 -- weights in grams (3 decimals), money in INR (2 decimals).
@@ -85,7 +86,7 @@ CREATE TABLE products (
     stock_weight    NUMERIC(12, 3) NOT NULL DEFAULT 0,          -- grams in stock (stock_unit = gram)
     created_at      TIMESTAMPTZ    NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ    NOT NULL DEFAULT now(),
-    CONSTRAINT products_category_chk CHECK (category IN ('Tumbler', 'Chain', 'Anklet', 'Ring')),
+    CONSTRAINT products_category_chk CHECK (category IN ('Tumbler', 'Chain', 'Anklet', 'Ring', 'Bullion')),
     CONSTRAINT products_metal_chk    CHECK (metal IN ('gold', 'silver')),
     CONSTRAINT products_weight_chk   CHECK (weight >= 0),
     CONSTRAINT products_quantity_chk CHECK (quantity >= 0),
@@ -128,6 +129,7 @@ CREATE TABLE invoices (
     invoice_number        VARCHAR(30)    NOT NULL,
     customer_id           INTEGER        REFERENCES customers (id) ON DELETE RESTRICT,
     party_id              INTEGER        REFERENCES wholesale_parties (id) ON DELETE RESTRICT,
+    parent_invoice_id     INTEGER        REFERENCES invoices (id) ON DELETE RESTRICT,  -- child bill -> its parent silver bill
     invoice_type          VARCHAR(10)    NOT NULL,
     invoice_date          TIMESTAMPTZ    NOT NULL DEFAULT now(),
     gold_rate_id          INTEGER        REFERENCES gold_rates (id) ON DELETE RESTRICT,
@@ -179,6 +181,7 @@ CREATE INDEX invoices_customer_idx ON invoices (customer_id);
 CREATE INDEX invoices_party_idx    ON invoices (party_id);
 CREATE INDEX invoices_date_idx     ON invoices (invoice_date DESC);
 CREATE INDEX invoices_type_date_idx ON invoices (invoice_type, invoice_date DESC);
+CREATE INDEX invoices_parent_idx    ON invoices (parent_invoice_id);
 CREATE INDEX invoices_created_by_idx ON invoices (created_by);
 
 -- ---------------------------------------------------------------------
@@ -199,12 +202,16 @@ CREATE TABLE invoice_items (
     making_charges  NUMERIC(14, 2) NOT NULL DEFAULT 0,
     discount        NUMERIC(14, 2) NOT NULL DEFAULT 0,
     total_amount    NUMERIC(14, 2) NOT NULL,
-    CONSTRAINT invoice_items_category_chk CHECK (category IN ('Tumbler', 'Chain', 'Anklet', 'Ring')),
+    touch           NUMERIC(5, 2),               -- silver bills: purity % of the line
+    pure_weight     NUMERIC(14, 4),              -- weight x quantity x touch / 100 (grams)
+    CONSTRAINT invoice_items_category_chk CHECK (category IN ('Tumbler', 'Chain', 'Anklet', 'Ring', 'Bullion')),
     CONSTRAINT invoice_items_metal_chk    CHECK (metal IN ('gold', 'silver')),
     CONSTRAINT invoice_items_weight_chk   CHECK (weight > 0),
     CONSTRAINT invoice_items_quantity_chk CHECK (quantity > 0),
     CONSTRAINT invoice_items_rate_chk     CHECK (gold_rate > 0),
     CONSTRAINT invoice_items_amounts_chk  CHECK (gold_amount >= 0 AND making_charges >= 0 AND discount >= 0),
+    CONSTRAINT invoice_items_touch_chk CHECK (touch IS NULL OR (touch > 0 AND touch <= 100)),
+    CONSTRAINT invoice_items_pure_chk  CHECK (pure_weight IS NULL OR pure_weight >= 0),
     CONSTRAINT invoice_items_discount_chk CHECK (discount <= gold_amount + making_charges),
     CONSTRAINT invoice_items_total_chk    CHECK (total_amount = gold_amount + making_charges - discount)
 );
@@ -247,6 +254,8 @@ CREATE TABLE wholesale_distribution_items (
     quantity_sold       INTEGER        NOT NULL DEFAULT 0,
     quantity_returned   INTEGER        NOT NULL DEFAULT 0,
     weight              NUMERIC(12, 3) NOT NULL DEFAULT 0,
+    touch               NUMERIC(5, 2),                 -- purity % of the issued pieces (optional)
+    pure_weight         NUMERIC(14, 4),                -- weight x touch / 100 of the issued pieces
     created_at          TIMESTAMPTZ    NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ    NOT NULL DEFAULT now(),
     CONSTRAINT wdi_issued_chk   CHECK (quantity_issued > 0),
@@ -254,6 +263,8 @@ CREATE TABLE wholesale_distribution_items (
     CONSTRAINT wdi_returned_chk CHECK (quantity_returned >= 0),
     CONSTRAINT wdi_balance_chk  CHECK (quantity_sold + quantity_returned <= quantity_issued),
     CONSTRAINT wdi_weight_chk   CHECK (weight >= 0),
+    CONSTRAINT wdi_touch_chk CHECK (touch IS NULL OR (touch > 0 AND touch <= 100)),
+    CONSTRAINT wdi_pure_chk  CHECK (pure_weight IS NULL OR pure_weight >= 0),
     CONSTRAINT wdi_distribution_product_key UNIQUE (distribution_id, product_id)
 );
 CREATE INDEX wdi_product_idx ON wholesale_distribution_items (product_id);
@@ -303,7 +314,8 @@ CREATE TABLE payments (
     received_by         INTEGER        REFERENCES users (id) ON DELETE SET NULL,
     created_at          TIMESTAMPTZ    NOT NULL DEFAULT now(),
     CONSTRAINT payments_amount_chk CHECK (amount > 0),
-    CONSTRAINT payments_method_chk CHECK (payment_method IN ('cash', 'card', 'upi', 'bank_transfer', 'cheque', 'other'))
+    -- silver_account: the unpaid balance of a wholesale bill moved to the party's silver account
+    CONSTRAINT payments_method_chk CHECK (payment_method IN ('cash', 'card', 'upi', 'bank_transfer', 'cheque', 'other', 'silver_account'))
 );
 CREATE INDEX payments_invoice_idx ON payments (invoice_id);
 CREATE INDEX payments_date_idx    ON payments (payment_date DESC);
@@ -323,5 +335,62 @@ CREATE TABLE store_settings (
     CONSTRAINT store_settings_single_row_chk CHECK (id = 1),
     CONSTRAINT store_settings_name_not_blank_chk CHECK (length(btrim(name)) > 0)
 );
+
+-- ---------------------------------------------------------------------
+-- 13-14. silver_ledger + wholesale_settlements
+--   Pure-silver account per wholesale party (debits: purchase, issue, bill; credits: cash, return,
+--   product_return), kept apart from the money ledger. Outstanding = debits - credits, never < 0.
+--   wholesale_settlements holds the final "Nil bill" snapshot.
+-- ---------------------------------------------------------------------
+CREATE TABLE silver_ledger (
+    id                    INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    party_id              INTEGER        NOT NULL REFERENCES wholesale_parties (id) ON DELETE RESTRICT,
+    entry_type            VARCHAR(20)    NOT NULL,
+    entry_date            TIMESTAMPTZ    NOT NULL DEFAULT now(),
+    gross_weight          NUMERIC(14, 3),
+    touch                 NUMERIC(5, 2),
+    amount                NUMERIC(14, 2),
+    silver_rate           NUMERIC(16, 5),        -- Rs per gram (per-kg rate / 1000, kept exact)
+    pure_weight           NUMERIC(14, 4) NOT NULL,
+    distribution_id       INTEGER        REFERENCES wholesale_distributions (id) ON DELETE RESTRICT,
+    invoice_id            INTEGER        REFERENCES invoices (id) ON DELETE RESTRICT,   -- 'bill': unpaid balance of this bill
+    pieces                INTEGER,
+    notes                 TEXT,
+    client_ref            VARCHAR(64),
+    receipt_number        VARCHAR(30),           -- payment / silver return / adjustment receipt
+    created_by            INTEGER        REFERENCES users (id) ON DELETE SET NULL,
+    created_at            TIMESTAMPTZ    NOT NULL DEFAULT now(),
+    CONSTRAINT silver_ledger_type_chk   CHECK (entry_type IN ('purchase', 'issue', 'bill', 'adjust_add', 'cash', 'return', 'product_return', 'adjust_less')),
+    CONSTRAINT silver_ledger_pure_chk   CHECK (
+        pure_weight > 0 OR (entry_type IN ('adjust_add', 'adjust_less') AND pure_weight = 0 AND amount > 0)
+    ),
+    CONSTRAINT silver_ledger_gross_chk  CHECK (gross_weight IS NULL OR gross_weight > 0),
+    CONSTRAINT silver_ledger_touch_chk  CHECK (touch IS NULL OR (touch > 0 AND touch <= 100)),
+    CONSTRAINT silver_ledger_cash_chk   CHECK (entry_type <> 'cash' OR (amount > 0 AND silver_rate > 0)),
+    CONSTRAINT silver_ledger_weight_chk CHECK (entry_type IN ('cash', 'bill', 'adjust_add', 'adjust_less') OR (gross_weight IS NOT NULL AND touch IS NOT NULL)),
+    CONSTRAINT silver_ledger_adjust_chk CHECK (entry_type NOT IN ('adjust_add', 'adjust_less') OR length(btrim(COALESCE(notes, ''))) > 0),
+    CONSTRAINT silver_ledger_bill_chk   CHECK (entry_type <> 'bill' OR invoice_id IS NOT NULL),
+    CONSTRAINT silver_ledger_client_ref_key UNIQUE (client_ref),
+    CONSTRAINT silver_ledger_receipt_key UNIQUE (receipt_number)
+);
+CREATE INDEX silver_ledger_party_idx ON silver_ledger (party_id, entry_date);
+CREATE INDEX silver_ledger_distribution_idx ON silver_ledger (distribution_id);
+CREATE INDEX silver_ledger_invoice_idx ON silver_ledger (invoice_id);
+
+-- Final settlement ("Nil bill"): a snapshot of the account taken when everything is cleared.
+CREATE TABLE wholesale_settlements (
+    id                INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    receipt_number    VARCHAR(30)    NOT NULL,
+    party_id          INTEGER        NOT NULL REFERENCES wholesale_parties (id) ON DELETE RESTRICT,
+    settled_at        TIMESTAMPTZ    NOT NULL DEFAULT now(),
+    summary           JSONB          NOT NULL,
+    notes             TEXT,
+    created_by        INTEGER        REFERENCES users (id) ON DELETE SET NULL,
+    created_at        TIMESTAMPTZ    NOT NULL DEFAULT now(),
+    CONSTRAINT wholesale_settlements_receipt_key UNIQUE (receipt_number)
+);
+CREATE INDEX wholesale_settlements_party_idx ON wholesale_settlements (party_id, settled_at DESC);
+CREATE SEQUENCE settlement_receipt_seq;
+CREATE SEQUENCE silver_receipt_seq;
 
 COMMIT;

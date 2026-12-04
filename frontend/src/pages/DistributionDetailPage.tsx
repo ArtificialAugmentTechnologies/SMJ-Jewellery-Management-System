@@ -7,6 +7,7 @@ import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { formatDateTime, num, toDateTimeInput } from '../lib/format';
 import type { Distribution } from '../lib/types';
+import { formatGrams } from '../lib/silver';
 import { Alert, Button, Card, CardHeader, DataTable, InfoRow, Input, PageHeader, PageLoader, Textarea } from '../components/ui';
 import { DistributionBadge, MovementBadge } from '../components/badges';
 
@@ -131,10 +132,28 @@ export default function DistributionDetailPage() {
                   <div>
                     <p className="font-medium">{r.productName}</p>
                     <p className="text-xs text-muted">
-                      {t(`categories.${r.category}`)} · {num(r.weight).toFixed(3)} g
+                      {t(`categories.${r.category}`)} · {num(r.weight).toFixed(3)} g ({t('silver.physical')})
                     </p>
                   </div>
                 ),
+              },
+              {
+                key: 'pw',
+                header: t('silver.pureWeight'),
+                align: 'right',
+                hideSm: true,
+                // Gross (pieces x weight per piece) x touch / 100.
+                render: (r) =>
+                  r.touch ? (
+                    <div className="tabular">
+                      <p>{formatGrams(r.pureWeight)}</p>
+                      <p className="text-xs text-muted">
+                        {formatGrams(r.weight)} × {Number(r.touch)}%
+                      </p>
+                    </div>
+                  ) : (
+                    '—'
+                  ),
               },
               { key: 'i', header: t('distribution.itemsTaken'), align: 'right', render: (r) => r.quantityIssued },
               { key: 's', header: t('distribution.itemsSold'), align: 'right', render: (r) => r.quantitySold },
