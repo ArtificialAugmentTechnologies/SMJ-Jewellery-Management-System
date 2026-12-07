@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Users } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
+import { ArrowRight, Users } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
@@ -37,9 +37,6 @@ export default function WholesaleBillPage() {
 
   return (
     <div>
-      <Link to="/wholesale" className="no-print mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {t('wholesale.title')}
-      </Link>
       <PageHeader title={t('wholesale.newBill')} subtitle={t('wholesale.newBillSubtitle')} />
       {owner && confirmed ? (
         <BillingFlow

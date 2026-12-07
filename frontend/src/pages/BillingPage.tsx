@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, Download, FileDown, Lock, Pencil, Printer, Wallet } from 'lucide-react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Download, FileDown, Lock, Pencil, Printer, Wallet } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useMode, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -206,9 +206,6 @@ export function InvoicePage() {
 
   return (
     <div>
-      <Link to="/billing" className="no-print mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {t('billing.title')}
-      </Link>
       <div className="no-print mb-4 flex flex-wrap items-center gap-2">
         <Button icon={Printer} onClick={() => window.print()}>
           {t('common.print')}
@@ -312,9 +309,6 @@ export function InvoiceEditPage() {
 
   return (
     <div>
-      <Link to={`/billing/${inv.id}`} className="no-print mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {inv.invoiceNumber}
-      </Link>
       <PageHeader title={`${t('retail.editBill')} · ${inv.invoiceNumber}`} />
       <BillingFlow
         type={inv.invoiceType}

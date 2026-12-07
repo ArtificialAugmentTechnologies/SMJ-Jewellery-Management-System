@@ -87,7 +87,7 @@ interface FieldWrapProps {
 
 function FieldWrap({ label, hint, error, required, id, children, className }: FieldWrapProps) {
   return (
-    <div className={cx('flex flex-col gap-1.5', className)}>
+    <div className={cx('flex min-w-0 flex-col gap-1.5', className)}>
       {label && (
         <label htmlFor={id} className="text-xs font-medium text-muted">
           {label}
@@ -247,7 +247,7 @@ export function Textarea({ label, hint, error, wrapClassName, className, id, req
 
 export function Card({ children, className, padded = true }: { children: ReactNode; className?: string; padded?: boolean }) {
   return (
-    <div className={cx('rounded-2xl border border-line bg-surface shadow-sm shadow-gold-900/[0.03]', padded && 'p-4 sm:p-5', className)}>
+    <div className={cx('min-w-0 rounded-2xl border border-line bg-surface shadow-sm shadow-gold-900/[0.03]', padded && 'p-4 sm:p-5', className)}>
       {children}
     </div>
   );
@@ -281,7 +281,8 @@ export function PageHeader({ title, subtitle, actions }: { title: ReactNode; sub
         <h1 className="font-display text-2xl font-semibold tracking-tight text-ink sm:text-3xl">{title}</h1>
         {subtitle && <p className="mt-1 text-sm text-muted">{subtitle}</p>}
       </div>
-      {actions && <div className="no-print flex flex-wrap items-center gap-2">{actions}</div>}
+      {/* Phones: the buttons share the full width, so they are big and easy to tap. */}
+      {actions && <div className="no-print flex w-full flex-wrap items-center gap-2 sm:w-auto *:flex-1 sm:*:flex-none">{actions}</div>}
     </div>
   );
 }

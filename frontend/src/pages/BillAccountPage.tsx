@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowDownLeft, ArrowLeft, FilePlus2, FileText, IndianRupee, Printer, Scale, SlidersHorizontal } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { ArrowDownLeft, FilePlus2, FileText, IndianRupee, Printer, Scale, SlidersHorizontal } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -40,9 +40,6 @@ export default function BillAccountPage() {
 
   return (
     <div>
-      <Link to={`/wholesale/parties/${party.id}?tab=bills`} className="no-print mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {localName(lang, party.name)}
-      </Link>
       <PageHeader
         title={`${t('billAccount.title')} · ${inv.invoiceNumber}`}
         subtitle={`${localName(lang, party.name)} · ${t('billAccount.parentOn', { date: formatDate(inv.invoiceDate, lang) })}`}

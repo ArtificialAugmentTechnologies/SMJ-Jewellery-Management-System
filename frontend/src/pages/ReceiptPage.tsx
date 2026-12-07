@@ -1,5 +1,5 @@
-import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, Printer } from 'lucide-react';
+import { useParams } from 'react-router-dom';
+import { Printer } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
@@ -20,14 +20,10 @@ export default function ReceiptPage() {
   if (loading && !r) return <PageLoader />;
   if (!r) return null;
   const titleKey = r.entry_type === 'cash' ? 'receipt.paymentTitle' : r.entry_type === 'return' ? 'receipt.returnTitle' : 'receipt.adjustTitle';
-  const back = r.invoice_id ? `/wholesale/bills/${r.invoice_id}` : `/wholesale/parties/${r.party_id}`;
 
   return (
     <div>
-      <div className="no-print mb-4 flex flex-wrap items-center justify-between gap-2">
-        <Link to={back} className="inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-          <ArrowLeft className="h-4 w-4" /> {r.invoice_number ?? localName(lang, r.party_name)}
-        </Link>
+      <div className="no-print mb-4 flex flex-wrap items-center justify-end gap-2">
         <Button icon={Printer} onClick={() => window.print()}>
           {t('common.print')}
         </Button>

@@ -1,5 +1,5 @@
-import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, Printer } from 'lucide-react';
+import { useParams } from 'react-router-dom';
+import { Printer } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
@@ -16,10 +16,7 @@ export default function SettlementPage() {
   if (!s) return null;
   return (
     <div>
-      <div className="no-print mb-4 flex flex-wrap items-center justify-between gap-2">
-        <Link to={`/wholesale/parties/${s.party_id}?tab=settlement`} className="inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-          <ArrowLeft className="h-4 w-4" /> {s.party_name}
-        </Link>
+      <div className="no-print mb-4 flex flex-wrap items-center justify-end gap-2">
         <Button icon={Printer} onClick={() => window.print()}>
           {t('common.print')}
         </Button>

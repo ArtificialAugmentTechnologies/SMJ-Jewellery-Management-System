@@ -79,7 +79,7 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
           <thead>
             <tr className="border-y border-line bg-gold-50/70 text-xs uppercase tracking-wide text-gold-900 dark:bg-gold-900/20 dark:text-gold-200">
               <th className="px-2 py-2 text-left">{t('invoice.sNo')}</th>
-              <th className="px-2 py-2 text-left">{t('invoice.product')}</th>
+              <th className="min-w-40 px-2 py-2 text-left">{t('invoice.product')}</th>
               <th className="px-2 py-2 text-right">{t('invoice.weight')}</th>
               <th className="px-2 py-2 text-right">{t('invoice.qty')}</th>
               <th className="px-2 py-2 text-right">{t('invoice.rate')}</th>
@@ -181,7 +181,7 @@ export default function InvoiceView({ invoice, draft = false }: { invoice: Invoi
             <thead>
               <tr className="border-y border-line bg-surface-2/70 text-xs uppercase tracking-wide text-muted">
                 <th className="px-2 py-2 text-left">{t('invoice.sNo')}</th>
-                <th className="px-2 py-2 text-left">{t('exchange.itemName')}</th>
+                <th className="min-w-36 px-2 py-2 text-left">{t('exchange.itemName')}</th>
                 <th className="px-2 py-2 text-right">{t('exchange.weight')}</th>
                 <th className="px-2 py-2 text-right">{t('exchange.lessWeight')}</th>
                 <th className="px-2 py-2 text-right">{t('exchange.netWeight')}</th>

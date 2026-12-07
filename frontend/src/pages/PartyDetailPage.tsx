@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, Mail, MapPin, PackageMinus, Pencil, Phone, Receipt } from 'lucide-react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Mail, MapPin, PackageMinus, Pencil, Phone, Receipt } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -61,9 +61,6 @@ export default function PartyDetailPage() {
 
   return (
     <div>
-      <Link to={`/wholesale?tab=${p.partyType}`} className="no-print mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {t(`partyTypesPlural.${p.partyType}`)}
-      </Link>
       <PageHeader
         title={localName(lang, p.name)}
         subtitle={t('wholesale.detailsTitle', { type: typeLabel })}

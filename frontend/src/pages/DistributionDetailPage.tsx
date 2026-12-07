@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, ClipboardCheck } from 'lucide-react';
+import { CheckCircle2, ClipboardCheck } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -77,9 +77,6 @@ export default function DistributionDetailPage() {
 
   return (
     <div>
-      <Link to="/wholesale?tab=distributions" className="no-print mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {t('wholesale.distributions')}
-      </Link>
       <PageHeader title={t('distribution.title', { id: d.id })} subtitle={d.purpose ?? undefined} actions={<DistributionBadge status={d.status} />} />
 
       <div className="mb-5 grid gap-5 lg:grid-cols-3">

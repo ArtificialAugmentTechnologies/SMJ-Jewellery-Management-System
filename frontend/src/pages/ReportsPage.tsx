@@ -237,7 +237,7 @@ export default function ReportsPage() {
   }
 
   const exportButtons = (
-    <div className="flex gap-2">
+    <div className="flex w-full flex-wrap gap-2 sm:w-auto *:flex-1 sm:*:flex-none">
       <Button variant="outline" icon={FileSpreadsheet} disabled={!rows?.length} onClick={exportExcel}>
         {t('reports.downloadExcel')}
       </Button>

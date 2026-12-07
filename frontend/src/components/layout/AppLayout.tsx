@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
+  ArrowLeft,
   BarChart3,
   Check,
   ChevronDown,
@@ -158,7 +159,11 @@ function ModeSwitch() {
     if (owner && owner !== m) navigate('/');
   };
   return (
-    <div role="radiogroup" aria-label={t('dashboard.switchMode')} className="flex rounded-xl border border-line bg-surface p-1 shadow-sm">
+    <div
+      role="radiogroup"
+      aria-label={t('dashboard.switchMode')}
+      className="order-last flex w-full rounded-xl border border-line bg-surface p-1 shadow-sm sm:order-0 sm:w-auto"
+    >
       {([
         ['retail', ShoppingBag],
         ['wholesale', Truck],
@@ -170,12 +175,12 @@ function ModeSwitch() {
           aria-checked={mode === m}
           onClick={() => choose(m)}
           className={cx(
-            'flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors sm:px-4',
+            'flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-base font-medium transition-colors sm:flex-none sm:px-4 sm:py-1.5 sm:text-sm',
             mode === m ? 'sidebar-gradient text-white shadow-sm' : 'text-muted hover:bg-surface-2 hover:text-ink',
           )}
         >
           <Icon className="h-4 w-4" />
-          <span className="max-[420px]:hidden">{t(`invoiceTypes.${m}`)}</span>
+          <span>{t(`invoiceTypes.${m}`)}</span>
         </button>
       ))}
     </div>
@@ -326,20 +331,21 @@ export default function AppLayout() {
 
       <div className="lg:pl-64">
         <header className="no-print sticky top-0 z-20 bg-bg/85 backdrop-blur">
-          <div className="flex h-16 items-center gap-3 px-4 sm:px-6">
+          {/* Phones: two rows (logo + small buttons, then a full-width Retail / Wholesale switch). From sm up: one row. */}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-2 px-3 py-2 sm:h-16 sm:flex-nowrap sm:gap-3 sm:px-6 sm:py-0">
             <button
               onClick={() => setOpen(true)}
-              className="rounded-lg p-2 text-muted hover:bg-surface-2 hover:text-ink lg:hidden"
+              className="-ml-1 rounded-lg p-2 text-muted hover:bg-surface-2 hover:text-ink lg:hidden"
               aria-label={t('nav.menu')}
             >
-              <Menu className="h-5 w-5" />
+              <Menu className="h-6 w-6" />
             </button>
             <div className="flex items-center gap-2 lg:hidden">
               <Logo size={28} />
               <span className="font-display font-semibold text-ink max-[380px]:hidden">SMJ</span>
             </div>
             <ModeSwitch />
-            <div className="ml-auto flex items-center gap-2">
+            <div className="ml-auto flex items-center gap-1.5 sm:gap-2">
               <RatePill />
               <LanguageToggle compact />
               <ThemeToggle />
@@ -348,10 +354,34 @@ export default function AppLayout() {
           <div className="glow-line glow-line-brand" aria-hidden />
         </header>
         <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:py-8">
+          <BackButton />
           <Outlet />
         </main>
         <DailyRateReminder />
       </div>
     </div>
+  );
+}
+
+/**
+ * One Back button at the top of every page (not the Dashboard), the same in retail
+ * and wholesale. It goes to the page you came from; opened directly, it goes home.
+ */
+function BackButton() {
+  const { t } = useI18n();
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
+  if (pathname === '/') return null;
+  // React Router numbers in-app history entries; 0 means this tab started on this page.
+  const canGoBack = ((window.history.state as { idx?: number } | null)?.idx ?? 0) > 0;
+  return (
+    <button
+      type="button"
+      onClick={() => (canGoBack ? navigate(-1) : navigate('/'))}
+      className="no-print mb-4 inline-flex items-center gap-2 rounded-lg border border-line bg-surface px-4 py-2 text-base font-medium text-ink shadow-sm transition-colors hover:bg-surface-2"
+    >
+      <ArrowLeft className="h-5 w-5" />
+      {t('common.back')}
+    </button>
   );
 }

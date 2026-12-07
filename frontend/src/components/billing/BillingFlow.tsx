@@ -912,7 +912,7 @@ export default function BillingFlow({
       )}
 
       {step === 1 && (
-        <div className="grid items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
           {livePreview}
           <div className="order-1 space-y-5">
           <Card>
@@ -1118,7 +1118,7 @@ export default function BillingFlow({
       )}
 
       {step === 2 && (
-        <div className="grid items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
           {livePreview}
           <div className="order-1 space-y-5">
           <Card>

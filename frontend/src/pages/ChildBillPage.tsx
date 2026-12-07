@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowDownLeft, ArrowLeft, ArrowUpRight, Coins, Package, Plus, Save, Trash2 } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { ArrowDownLeft, ArrowUpRight, Coins, Package, Plus, Save, Trash2 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useRate, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -163,12 +163,9 @@ export default function ChildBillPage() {
 
   return (
     <div>
-      <Link to={`/wholesale/bills/${parent.id}`} className="mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {parent.invoiceNumber}
-      </Link>
       <PageHeader title={t('childBill.title')} subtitle={`${t('childBill.parent')}: ${parent.invoiceNumber} · ${localName(lang, parent.party?.name)}`} />
 
-      <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
         <div className="space-y-5">
           <Card>
             <Input label={t('common.date')} type="datetime-local" value={date} onChange={(e) => setDate(e.target.value)} wrapClassName="max-w-xs" />
