@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Download, FileDown, Plus, Printer, Save, Trash2 } from 'lucide-react';
+import { Download, FileDown, Plus, Printer, Save, Trash2, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useRate, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -601,8 +601,8 @@ export function PurchaseHistory() {
           <Input label={t('common.to')} type="date" value={to} onChange={(e) => setTo(e.target.value)} />
           <div className="flex items-end lg:col-span-4">
             <Button
-              variant="ghost"
               size="sm"
+              icon={X}
               onClick={() => {
                 setSearch('');
                 setFrom('');

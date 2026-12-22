@@ -65,6 +65,7 @@ CREATE TABLE gold_rates (
     effective_date        TIMESTAMPTZ    NOT NULL DEFAULT now(),
     updated_by            INTEGER        REFERENCES users (id) ON DELETE SET NULL,
     created_at            TIMESTAMPTZ    NOT NULL DEFAULT now(),
+    gold_entered          BOOLEAN        NOT NULL DEFAULT true,  -- false: gold left blank, previous rate carried forward
     CONSTRAINT gold_rates_gold_positive_chk   CHECK (gold_rate_per_gram > 0),
     CONSTRAINT gold_rates_silver_positive_chk CHECK (silver_rate_per_gram > 0)
 );

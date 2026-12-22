@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Info, Mail, Pencil, Phone, SearchX, ShoppingBag, UserPlus } from 'lucide-react';
+import { Info, Mail, Pencil, Phone, SearchX, ShoppingBag, UserPlus, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useToast } from '../context/AppProviders';
 import { api, ApiError } from '../lib/api';
@@ -95,7 +95,7 @@ export default function CustomersPage() {
           <Input label={t('customers.purchasedFrom')} type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
           <Input label={t('customers.purchasedTo')} type="date" value={to} onChange={(e) => setTo(e.target.value)} />
           <div className="flex items-end">
-            <Button variant="ghost" size="sm" onClick={clearFilters} disabled={sort === 'recent' && !filtered}>
+            <Button size="sm" icon={X} onClick={clearFilters}>
               {t('common.clear')}
             </Button>
           </div>

@@ -9,7 +9,7 @@ import { formatDateTime, formatInt, formatMoney, formatMonth, formatWeight, num,
 import { localName } from '../lib/transliterate';
 import { formatKg } from '../lib/silver';
 import { purchaseSide } from '../lib/ledger';
-import type { GoldRate, InvoiceRow, PurchaseRow } from '../lib/types';
+import { goldRateText, type GoldRate, type InvoiceRow, type PurchaseRow } from '../lib/types';
 import { Button, Card, CardHeader, DataTable, PageHeader, PageLoader, StatCard, cx } from '../components/ui';
 import { PaymentBadge } from '../components/badges';
 import { PieChart, TrendChart } from '../components/TrendChart';
@@ -77,14 +77,14 @@ export default function DashboardPage() {
               <p className="flex items-center gap-2 text-sm font-medium text-white/85">
                 <Coins className="h-4 w-4" /> {t('rate.todaySilver')}
               </p>
-              <p className="tabular mt-2 font-display text-4xl font-semibold sm:text-5xl">
+              <p className="tabular mt-2 text-4xl font-semibold sm:text-5xl">
                 {rate ? formatMoney(rate.silverRatePerGram) : t('rate.notSet')}
               </p>
               <p className="text-sm text-white/80">{t('rate.perGram')}</p>
             </div>
             <div className="rounded-xl bg-white/15 px-4 py-3 backdrop-blur-sm">
               <p className="text-xs font-medium text-white/85">{t('rate.todayGold')}</p>
-              <p className="tabular mt-1 text-2xl font-semibold">{rate ? formatMoney(rate.goldRatePerGram) : '—'}</p>
+              <p className="tabular mt-1 text-2xl font-semibold">{rate ? goldRateText(rate, formatMoney) : '—'}</p>
               <p className="text-xs text-white/80">{t('rate.perGram')}</p>
             </div>
           </div>

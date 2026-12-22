@@ -5,7 +5,7 @@ import { useAuth, useRate, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { formatDateTime, formatMoney, num, toDateTimeInput } from '../lib/format';
-import type { GoldRate } from '../lib/types';
+import { goldRateText, type GoldRate } from '../lib/types';
 import { Alert, Button, Card, CardHeader, DataTable, Input, PageHeader } from '../components/ui';
 
 export default function GoldRatePage() {
@@ -61,7 +61,7 @@ export default function GoldRatePage() {
                 </div>
                 <div className="rounded-xl bg-surface-2 p-4">
                   <p className="text-xs font-medium text-muted">{t('rate.todayGold')}</p>
-                  <p className="tabular mt-1 text-2xl font-semibold text-ink">{formatMoney(rate.goldRatePerGram)}</p>
+                  <p className="tabular mt-1 text-2xl font-semibold text-ink">{goldRateText(rate, formatMoney)}</p>
                   <p className="text-xs text-muted">{t('rate.perGram')}</p>
                 </div>
               </div>
@@ -126,7 +126,7 @@ export default function GoldRatePage() {
           columns={[
             { key: 'd', header: t('rate.effectiveDate'), render: (r) => formatDateTime(r.effectiveDate, lang) },
             { key: 's', header: t('rate.silver'), align: 'right', render: (r) => <span className="tabular font-medium">{formatMoney(r.silverRatePerGram)}</span> },
-            { key: 'g', header: t('rate.gold'), align: 'right', render: (r) => <span className="tabular">{formatMoney(r.goldRatePerGram)}</span> },
+            { key: 'g', header: t('rate.gold'), align: 'right', render: (r) => <span className="tabular">{goldRateText(r, formatMoney)}</span> },
             { key: 'u', header: t('stock.recordedBy'), render: (r) => r.updatedByName ?? '—', hideSm: true },
             { key: 'c', header: t('common.date'), render: (r) => formatDateTime(r.createdAt, lang), hideSm: true },
           ]}

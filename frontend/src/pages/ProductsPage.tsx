@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { Barcode as BarcodeIcon, Info, Pencil, Plus, Printer, Trash2 } from 'lucide-react';
+import { Barcode as BarcodeIcon, Info, Pencil, Printer, Trash2, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -18,9 +18,10 @@ export default function ProductsPage() {
   const [category, setCategory] = useState('');
   // When the product was added: '' = any time, else a number of days back (0 = today).
   const [added, setAdded] = useState('');
-  const [sort, setSort] = useState<'name' | 'newest'>('name');
+  // '' = the default order (by category and name).
+  const [sort, setSort] = useState<'' | 'name' | 'newest' | 'oldest'>('');
   const debounced = useDebounced(search);
-  const [editing, setEditing] = useState<Product | 'new' | null>(null);
+  const [editing, setEditing] = useState<Product | null>(null);
   const [viewing, setViewing] = useState<Product | null>(null);
   const [labelsFor, setLabelsFor] = useState<Product | null>(null);
   const { data, loading, error, reload } = useAsync(() => {
@@ -32,8 +33,8 @@ export default function ProductsPage() {
       d.setDate(d.getDate() - Number(added));
       addedFrom = d.toISOString();
     }
-    // A date filter is for finding new products: list the latest first.
-    const order = added !== '' ? 'newest' : sort;
+    // With a date filter and no chosen order, list the latest first.
+    const order = sort || (added !== '' ? 'newest' : 'name');
     return api.get<{ data: Product[] }>('/products', { search: debounced, category, added_from: addedFrom, sort: order }).then((r) => r.data);
   }, [debounced, category, added, sort]);
   // The Others filter: items received in an old item exchange, with how each was weighed and valued.
@@ -51,16 +52,8 @@ export default function ProductsPage() {
 
   return (
     <div>
-      <PageHeader
-        title={t('products.title')}
-        actions={
-          isAdmin && (
-            <Button icon={Plus} onClick={() => setEditing('new')}>
-              {t('products.add')}
-            </Button>
-          )
-        }
-      />
+      {/* Products are created through Stock Inward, not here. */}
+      <PageHeader title={t('products.title')} />
       <Card>
         <div className="mb-4 flex flex-wrap gap-3">
           <Input placeholder={t('products.searchPlaceholder')} value={search} onChange={(e) => setSearch(e.target.value)} wrapClassName="w-full sm:w-72" aria-label={t('common.search')} />
@@ -76,7 +69,7 @@ export default function ProductsPage() {
             aria-label={t('products.addedFilter')}
             value={added}
             onChange={(e) => setAdded(e.target.value)}
-            placeholder={t('products.addedAny')}
+            placeholder={t('common.all')}
             options={[
               { value: '0', label: t('products.addedToday') },
               { value: '7', label: t('products.addedDays', { days: 7 }) },
@@ -84,18 +77,29 @@ export default function ProductsPage() {
             ]}
             wrapClassName="w-full sm:w-44"
           />
-          {added === '' && (
-            <Select
-              aria-label={t('products.sortBy')}
-              value={sort}
-              onChange={(e) => setSort(e.target.value as 'name' | 'newest')}
-              options={[
-                { value: 'name', label: t('products.sortName') },
-                { value: 'newest', label: t('products.sortNewest') },
-              ]}
-              wrapClassName="w-full sm:w-44"
-            />
-          )}
+          <Select
+            aria-label={t('products.sortBy')}
+            value={sort}
+            onChange={(e) => setSort(e.target.value as typeof sort)}
+            placeholder={t('common.all')}
+            options={[
+              { value: 'name', label: t('products.sortName') },
+              { value: 'newest', label: t('products.sortNewest') },
+              { value: 'oldest', label: t('products.sortOldest') },
+            ]}
+            wrapClassName="w-full sm:w-44"
+          />
+          <Button
+            icon={X}
+            onClick={() => {
+              setSearch('');
+              setCategory('');
+              setAdded('');
+              setSort('');
+            }}
+          >
+            {t('common.clear')}
+          </Button>
         </div>
         {/* A failed load must not look like an empty shop. */}
         {!!error && (
@@ -225,7 +229,7 @@ export default function ProductsPage() {
         />
       </Card>
       <ProductFormModal
-        product={editing === 'new' ? null : editing}
+        product={editing}
         open={editing !== null}
         onClose={() => setEditing(null)}
         onSaved={() => {

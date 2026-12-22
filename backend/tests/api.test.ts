@@ -817,6 +817,22 @@ describe('Wholesale silver accounts (shopkeeper and line member)', () => {
     assert.equal(ledger[2].balance_after, '2019.9978');
   });
 
+  it('silver given is valued at the day rate, so cash paid against it never shows money owed to the party', async () => {
+    const p = await api('POST', '/wholesale/parties', { name: 'Rupee Check Party', mobile_number: '9345678955', party_type: 'party' });
+    assert.equal(p.status, 201, JSON.stringify(p.body));
+    const rate = Number((await api('GET', '/gold-rates/on')).body.data.silverRatePerGram);
+    assert.ok(rate > 0);
+    const given = await api('POST', `/wholesale/parties/${p.body.data.id}/silver`, { type: 'purchase', gross_weight: '1000', touch: '100' });
+    assert.equal(given.status, 201, JSON.stringify(given.body));
+    assert.equal(Number(given.body.data.entry.amount), 1000 * rate);
+    assert.equal(Number(given.body.data.summary.amount_outstanding), 1000 * rate);
+    const cash = await api('POST', `/wholesale/parties/${p.body.data.id}/silver`, { type: 'cash', amount: String(100 * rate), silver_rate: String(rate) });
+    assert.equal(cash.status, 201, JSON.stringify(cash.body));
+    assert.equal(Number(cash.body.data.summary.amount_outstanding), 900 * rate);
+    const party = (await api('GET', `/wholesale/parties/${p.body.data.id}`)).body.data;
+    assert.equal(Number(party.stats.outstanding), 900 * rate);
+  });
+
   it('refuses credits beyond the balance, bad touch or rate, and silver given by staff', async () => {
     const over = await api('POST', `/wholesale/parties/${shopId}/silver`, { type: 'return', gross_weight: '5000', touch: '85' });
     assert.equal(over.status, 400);

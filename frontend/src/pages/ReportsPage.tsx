@@ -285,7 +285,7 @@ export default function ReportsPage() {
             <Button type="submit" icon={Play} className="flex-1 whitespace-nowrap">
               {t('reports.run')}
             </Button>
-            <Button type="button" variant="outline" icon={X} onClick={clearFilters} title={t('common.clear')}>
+            <Button type="button" icon={X} onClick={clearFilters} title={t('common.clear')}>
               {t('common.clear')}
             </Button>
           </div>

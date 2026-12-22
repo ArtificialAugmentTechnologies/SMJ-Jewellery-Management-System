@@ -729,6 +729,7 @@ const en = {
     sortBy: 'Sort by',
     sortName: 'Sort: by name',
     sortNewest: 'Sort: newest first',
+    sortOldest: 'Sort: oldest first',
   },
   others: {
     nameRequired: 'Enter the product name',
@@ -885,7 +886,7 @@ const en = {
     subtitle: 'Sales, stock and payment reports with export',
     select: 'Report',
     run: 'Generate Report',
-    rows: '{count} rows',
+    rows: '{count} row(s)',
     sheetTitle: 'Report sheet',
     downloadExcel: 'Download Excel',
     downloadPdf: 'Download PDF',

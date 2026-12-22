@@ -29,6 +29,7 @@ import { useAuth, useMode, useRate, useTheme, type Mode } from '../../context/Ap
 import { formatMoney } from '../../lib/format';
 import { loadStoreDetails } from '../../lib/store';
 import { phoneAllows, useIsPhone } from '../../lib/hooks';
+import { goldRateText } from '../../lib/types';
 import { cx } from '../ui';
 import { DailyRateReminder, OPEN_RATE_REMINDER_EVENT, isRateStale } from './DailyRateReminder';
 
@@ -293,7 +294,7 @@ function RatePill() {
       <span className="hidden items-center gap-1.5 sm:flex">
         <span className="h-2 w-2 rounded-full bg-amber-400" />
         <span className="hidden text-muted md:inline">{t('rate.gold')}</span>
-        <span className="tabular font-semibold text-ink">{formatMoney(rate.goldRatePerGram)}</span>
+        <span className="tabular font-semibold text-ink">{goldRateText(rate, formatMoney)}</span>
       </span>
     </NavLink>
   );

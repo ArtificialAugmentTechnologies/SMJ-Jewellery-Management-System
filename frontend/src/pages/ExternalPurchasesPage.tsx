@@ -1,6 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { CheckCircle2, Clock, Scale, ShoppingBag, Store } from 'lucide-react';
+import { CheckCircle2, Clock, Scale, ShoppingBag, Store, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -60,7 +60,7 @@ export default function ExternalPurchasesPage() {
             options={EXTERNAL_STATUSES.map((x) => ({ value: x, label: t(`external.status_${x}`) }))}
           />
           <div className="flex items-end">
-            <Button variant="ghost" size="sm" onClick={() => setFilters(NO_FILTERS)}>
+            <Button size="sm" icon={X} onClick={() => setFilters(NO_FILTERS)}>
               {t('common.clear')}
             </Button>
           </div>

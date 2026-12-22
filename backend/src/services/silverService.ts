@@ -7,8 +7,23 @@ import { eq, sql } from 'drizzle-orm';
 import type { DbOrTx, Tx } from '../config/db.js';
 import { SILVER_DEBITS, silverLedger, wholesaleParties, type SilverEntryType } from '../models/schema.js';
 import { badRequest, notFound } from '../utils/errors.js';
-import { fromPureUnits, toPureUnits } from '../utils/silver.js';
-import { toPaise } from '../utils/money.js';
+import { fromPureUnits, toPureUnits, valueOfPure } from '../utils/silver.js';
+import { fromPaise, toPaise } from '../utils/money.js';
+
+/** Entries that move silver without a rupee figure of their own (valued at the day's rate). */
+const UNPRICED_TYPES = new Set<SilverEntryType>(['purchase', 'issue', 'product_return']);
+
+/** Silver rate in force on a date (the earliest rate if the date is before every rate). */
+async function silverRateFor(db: DbOrTx, date: Date): Promise<string | null> {
+  const r = await db.execute<{ rate: string }>(sql`
+    SELECT silver_rate_per_gram::text AS rate FROM gold_rates
+    ORDER BY (effective_date <= ${date.toISOString()}) DESC,
+             CASE WHEN effective_date <= ${date.toISOString()} THEN effective_date END DESC NULLS LAST,
+             effective_date ASC, id DESC
+    LIMIT 1
+  `);
+  return r.rows[0]?.rate ?? null;
+}
 
 /** Credits within this much of the balance clear it exactly (cash conversions leave 0.1 mg dust). */
 const DUST = 10n; // 0.0010 g
@@ -133,6 +148,18 @@ export async function addSilverEntry(tx: Tx, e: SilverEntryInput) {
     if (pure > outstanding) pure = outstanding; // clears the last fraction of a milligram
     if (pure <= 0n) throw badRequest('nothing_outstanding', 'There is no pure silver outstanding for this account');
   }
+  // Silver given / issued on a distribution / products returned carry no rupees of their own:
+  // value them at that day's silver rate, so the rupee balance moves with the silver
+  // (otherwise cash paid against silver given shows as money owed to the party).
+  let amount = e.amount ?? null;
+  let silverRate = e.silverRate ?? null;
+  if (amount === null && UNPRICED_TYPES.has(e.type)) {
+    const rate = await silverRateFor(tx, e.date ?? new Date());
+    if (rate && Number(rate) > 0) {
+      amount = fromPaise(valueOfPure(pure, rate));
+      silverRate = rate;
+    }
+  }
   // Payments, silver returns and adjustments each get their own receipt number.
   const prefix = RECEIPT_PREFIX[e.type];
   let receiptNumber: string | null = null;
@@ -149,8 +176,8 @@ export async function addSilverEntry(tx: Tx, e: SilverEntryInput) {
       entryDate: e.date ?? new Date(),
       grossWeight: e.grossWeight ?? null,
       touch: e.touch ?? null,
-      amount: e.amount ?? null,
-      silverRate: e.silverRate ?? null,
+      amount,
+      silverRate,
       pureWeight: fromPureUnits(pure),
       distributionId: e.distributionId ?? null,
       invoiceId: e.invoiceId ?? null,

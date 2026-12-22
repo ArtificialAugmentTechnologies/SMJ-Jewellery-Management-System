@@ -59,10 +59,16 @@ export interface GoldRate {
   id: number;
   goldRatePerGram: string;
   silverRatePerGram: string;
+  /** False when the admin left gold blank and the previous gold rate was carried forward. */
+  goldEntered?: boolean;
   effectiveDate: string;
   createdAt: string;
   updatedByName?: string | null;
 }
+
+/** The gold rate for display: "—" when the admin did not enter it on this rate update. */
+export const goldRateText = (r: Pick<GoldRate, 'goldRatePerGram' | 'goldEntered'>, fmt: (v: string) => string) =>
+  r.goldEntered === false ? '—' : fmt(r.goldRatePerGram);
 
 export interface Customer {
   id: number;

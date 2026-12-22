@@ -40,7 +40,7 @@ export const env = {
     .map((o) => o.trim())
     .filter(Boolean),
   mobileLoginNumbers: parsed.data.MOBILE_LOGIN_NUMBERS.split(',')
-    .map((n) => n.replace(/D/g, '').slice(-10))
+    .map((n) => n.replace(/\D/g, '').slice(-10))
     .filter((n) => n.length === 10),
   isProduction: parsed.data.NODE_ENV === 'production',
 };

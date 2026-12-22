@@ -731,6 +731,7 @@ const hi: Dictionary = {
     sortBy: 'क्रम',
     sortName: 'क्रम: नाम से',
     sortNewest: 'क्रम: नया पहले',
+    sortOldest: 'क्रम: पुराना पहले',
   },
   others: {
     nameRequired: 'उत्पाद का नाम दर्ज करें',

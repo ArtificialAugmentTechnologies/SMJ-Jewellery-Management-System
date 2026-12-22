@@ -116,6 +116,7 @@ export function LabelSettingsFields({ labels }: { labels?: number }) {
       <div className="grid gap-3 sm:grid-cols-3">
         <Select
           label={t('labels.paper')}
+          wrapClassName="sm:col-span-3"
           value={s.paper}
           onChange={(e) => set({ paper: e.target.value as Paper })}
           options={PAPER_OPTIONS.map((p) => ({ value: p, label: t(`labels.papers.${p}`) }))}

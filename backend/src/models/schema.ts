@@ -67,6 +67,8 @@ export const goldRates = pgTable('gold_rates', {
   id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
   goldRatePerGram: numeric('gold_rate_per_gram', { precision: 12, scale: 2 }).notNull(),
   silverRatePerGram: numeric('silver_rate_per_gram', { precision: 12, scale: 2 }).notNull(),
+  // False when the admin left gold blank and the previous gold rate was carried forward.
+  goldEntered: boolean('gold_entered').notNull().default(true),
   effectiveDate: ts('effective_date').notNull().defaultNow(),
   updatedBy: integer('updated_by').references(() => users.id),
   createdAt: ts('created_at').notNull().defaultNow(),

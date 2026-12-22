@@ -15,7 +15,7 @@ const listSchema = z.object({
   /** Only products created at or after this moment (the client sends its own local midnight). */
   added_from: z.string().datetime({ offset: true }).optional(),
   /** name (default): by category and name; newest: the latest added first. */
-  sort: z.enum(['name', 'newest']).optional(),
+  sort: z.enum(['name', 'newest', 'oldest']).optional(),
   ...v.pagination,
   limit: z.coerce.number().int().min(1).max(500).default(200),
 });
@@ -74,7 +74,13 @@ export async function listProducts(req: Request, res: Response) {
     .from(products)
     .where(conditions.length ? and(...conditions) : undefined)
     // Items received in exchange: the latest first.
-    .orderBy(...(q.category === OTHERS || q.sort === 'newest' ? [desc(products.id)] : [asc(products.category), asc(products.productName)]))
+    .orderBy(
+      ...(q.sort === 'oldest'
+        ? [asc(products.id)]
+        : q.category === OTHERS || q.sort === 'newest'
+          ? [desc(products.id)]
+          : [asc(products.category), asc(products.productName)]),
+    )
     .limit(q.limit)
     .offset(q.offset);
   // "Others" products carry how they were received. One taken off its bill again has no details: not listed.

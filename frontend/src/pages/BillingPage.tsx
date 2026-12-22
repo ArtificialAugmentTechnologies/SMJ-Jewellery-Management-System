@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Download, FileDown, Lock, Pencil, Undo2, Wallet } from 'lucide-react';
+import { Download, FileDown, Lock, Pencil, Undo2, Wallet, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useMode, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -123,7 +123,7 @@ function SalesHistory() {
             ]}
           />
           <div className="flex items-end lg:col-span-5">
-            <Button variant="ghost" size="sm" onClick={clear}>
+            <Button size="sm" icon={X} onClick={clear}>
               {t('common.clear')}
             </Button>
             {data && (

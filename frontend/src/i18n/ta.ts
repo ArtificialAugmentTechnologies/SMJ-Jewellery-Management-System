@@ -731,6 +731,7 @@ const ta: Dictionary = {
     sortBy: 'வரிசை',
     sortName: 'வரிசை: பெயர்',
     sortNewest: 'வரிசை: புதியவை முதலில்',
+    sortOldest: 'வரிசை: பழையவை முதலில்',
   },
   others: {
     nameRequired: 'பொருளின் பெயரை உள்ளிடவும்',
