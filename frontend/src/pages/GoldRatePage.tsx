@@ -47,7 +47,7 @@ export default function GoldRatePage() {
 
   return (
     <div>
-      <PageHeader title={t('nav.goldRate')} subtitle={t('rate.historyNote')} />
+      <PageHeader title={t('nav.goldRate')} />
       <div className="mb-5 grid gap-5 lg:grid-cols-2">
         <Card>
           <CardHeader title={t('rate.current')} icon={Coins} />

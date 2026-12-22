@@ -187,7 +187,6 @@ input[type='number'] {
   .coin-glint { animation: coin-glint 4.5s ease-in-out 0.6s infinite; }
   .login-card { animation: login-card 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both; }
   .login-rise { opacity: 0; animation: login-rise 600ms ease-out forwards; }
-  .glow-line::after { animation: glow-sweep 4s ease-in-out infinite; }
 }
 
 @keyframes login-spin {
@@ -256,5 +255,69 @@ input[type='number'] {
   }
   .no-print {
     display: none !important;
+  }
+}
+
+/* ---- 3-inch (80 mm) thermal bill: see ThermalReceipt.tsx and printBill() ---------- */
+/* The receipt itself: 72 mm is the printable width of an 80 mm roll. Sizes match a shop counter bill. */
+.thermal-receipt {
+  box-sizing: border-box;
+  width: 72mm;
+  padding: 3mm 0 5mm;
+  color: #000;
+  background: #fff;
+  font-family: Arial, 'Noto Sans Tamil', 'Noto Sans Devanagari', sans-serif;
+  font-size: 10pt;
+  line-height: 1.35;
+}
+.thermal-receipt p { margin: 0; overflow-wrap: anywhere; }
+.thermal-receipt hr { border: 0; border-top: 1px dashed #000; margin: 2mm 0; }
+.thermal-receipt hr.tr-double { border-top: 3px double #000; }
+.thermal-receipt .tr-center { text-align: center; }
+.thermal-receipt .tr-right { text-align: right; }
+.thermal-receipt .tr-shop { font-size: 15pt; font-weight: 800; text-transform: uppercase; letter-spacing: 0.3pt; }
+.thermal-receipt .tr-title { margin: 1.5mm 0; font-size: 12pt; font-weight: 800; text-transform: uppercase; letter-spacing: 1pt; }
+.thermal-receipt .tr-line { display: flex; justify-content: space-between; gap: 2mm; }
+.thermal-receipt .tr-value { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.thermal-receipt .tr-item { margin-bottom: 1.5mm; }
+.thermal-receipt .tr-bold { font-weight: 700; }
+.thermal-receipt .tr-big { font-size: 13pt; font-weight: 800; }
+.thermal-receipt .tr-small { font-size: 9pt; }
+.thermal-receipt .tr-thanks { margin-top: 3mm; }
+.thermal-receipt * { color: #000 !important; }
+
+/* On screen: the bill as a strip of 80 mm paper, at its real size. */
+.thermal-preview {
+  box-sizing: border-box;
+  width: 80mm;
+  margin: 0 auto;
+  padding: 0 4mm;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.08);
+}
+
+/* The copy that is printed: hidden on screen, laid out off screen for a moment so printBill() can
+   measure the length of the bill. */
+.thermal-sheet { display: none; }
+.thermal-sheet.thermal-measure {
+  display: block;
+  position: absolute;
+  left: -10000px;
+  top: 0;
+}
+
+@media print {
+  /* Only the receipt goes on the roll; nothing else may add length to it. */
+  html.print-thermal body > *:not(.thermal-sheet) {
+    display: none !important;
+  }
+  html.print-thermal .thermal-sheet {
+    display: block;
+    margin: 0 4mm;
+  }
+  html.print-thermal .thermal-sheet,
+  html.print-thermal .thermal-sheet * {
+    visibility: visible !important;
   }
 }

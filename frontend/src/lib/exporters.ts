@@ -4,8 +4,8 @@
  */
 import { jsPDF } from 'jspdf';
 import { autoTable } from 'jspdf-autotable';
-import { gstTypeOf, type Invoice } from './types';
-import { SIGNATURE_BOX, SIGNATURE_STROKES, strokeSegments } from './signature';
+import { gstTypeOf, type Invoice, type Purchase } from './types';
+import { purchaseLedger, wholesaleLedger, type LedgerSum } from './ledger';
 import { formatAmount, formatPercent, formatDate, formatDateTime, num } from './format';
 import { STORE } from './store';
 
@@ -109,6 +109,12 @@ export function buildInvoicePdf(inv: Invoice) {
     `Payment Status: ${inv.paymentStatus.toUpperCase()}`,
   ];
   doc.text(detailLines, w / 2 + 10, 44);
+
+  if (inv.invoiceType === 'wholesale') {
+    drawWholesaleLedger(doc, inv);
+    pdfFooter(doc, inv);
+    return doc;
+  }
 
   autoTable(doc, {
     startY: 64,
@@ -230,12 +236,6 @@ export function buildInvoicePdf(inv: Invoice) {
   doc.setFontSize(9);
   doc.text('Paid', w - 80, y);
   doc.text(rs(inv.amountPaid), w - 14, y, { align: 'right' });
-  if (inv.invoiceType === 'wholesale') {
-    // Balance due is shown on wholesale bills only.
-    y += 5;
-    doc.text('Balance Due', w - 80, y);
-    doc.text(rs(num(inv.grandTotal) - num(inv.amountPaid)), w - 14, y, { align: 'right' });
-  }
 
   if (inv.notes) {
     doc.setFontSize(8.5);
@@ -243,33 +243,103 @@ export function buildInvoicePdf(inv: Invoice) {
     doc.text(doc.splitTextToSize(`Notes: ${inv.notes}`, 95), 14, totalsTop);
   }
 
+  pdfFooter(doc, inv);
+  return doc;
+}
+
+/** Signature lines and thank-you note at the foot of a bill (no drawn signature). */
+function pdfFooter(doc: jsPDF, inv: Pick<Invoice, 'createdByName'>) {
+  const w = doc.internal.pageSize.getWidth();
   const bottom = doc.internal.pageSize.getHeight() - 22;
   doc.setDrawColor(200, 190, 170);
   doc.line(14, bottom, 70, bottom);
   doc.line(w - 70, bottom, w - 14, bottom);
+  doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(110, 100, 80);
   doc.text('Customer Signature', 14, bottom + 5);
   doc.text('Authorised Signatory', w - 14, bottom + 5, { align: 'right' });
-  // Sample signature (placeholder) above the signatory line: 160 x 50 units drawn 40 x 12.5 mm.
-  const scale = 40 / SIGNATURE_BOX.width;
-  const sigLeft = w - 14 - 40;
-  const sigTop = bottom - 1 - SIGNATURE_BOX.height * scale;
-  doc.setDrawColor(70, 40, 110);
-  doc.setLineWidth(0.4);
-  doc.setLineCap('round');
-  doc.setLineJoin('round');
-  for (const s of SIGNATURE_STROKES) {
-    doc.lines(strokeSegments(s), sigLeft + s.start[0] * scale, sigTop + s.start[1] * scale, [scale, scale], 'S');
-  }
-  doc.setLineWidth(0.2);
   doc.setTextColor(...GOLD);
   doc.text(`Thank you for shopping with ${STORE.name}!`, w / 2, bottom + 13, { align: 'center' });
   if (inv.createdByName) {
     doc.setTextColor(150, 140, 120);
     doc.text(`Prepared by ${inv.createdByName}`, 14, bottom - 4);
   }
-  return doc;
+}
+
+const grams = (v: number | null | undefined) =>
+  v == null ? '-' : `${v < 0 ? '- ' : ''}${Math.abs(v).toLocaleString('en-IN', { minimumFractionDigits: 3, maximumFractionDigits: 4 })}`;
+const money = (v: number | null | undefined) => (v == null ? '-' : `${v < 0 ? '- ' : ''}${formatAmount(Math.abs(v))}`);
+/** Who has to give, for a signed balance (positive = the other side). */
+export const sideText = (v: number, positive: string, negative: string) =>
+  Math.abs(v) < 0.0005 ? 'Settled' : v > 0 ? positive : negative;
+
+const PDF_SUM_LABEL: Record<LedgerSum['kind'], string> = {
+  discount: 'Discount',
+  gst: 'GST',
+  igst: 'IGST',
+  billTotal: 'Bill Total',
+  received: 'Received',
+  old: 'Old Balance',
+  closing: 'Bill Closing',
+  balance: 'Balance',
+};
+const PDF_KIND_LABEL = { silver: 'Silver received', cash: 'Cash received', product: 'Products returned' } as const;
+
+/** Shared table look for the estimate-style bills (wholesale and purchase). */
+export function ledgerPdfTable(
+  doc: jsPDF,
+  startY: number,
+  body: (string | number)[][],
+  foot: { label: string; pure: string; amount: string; strong?: boolean }[],
+  withQty = true,
+) {
+  const n = withQty ? 7 : 6;
+  autoTable(doc, {
+    startY,
+    head: [['#', 'Item', 'Weight (g)', ...(withQty ? ['Qty'] : []), 'Touch %', 'Pure (g)', 'Amount (Rs.)']],
+    body,
+    foot: foot.map((f) => [
+      { content: f.label, colSpan: n - 2, styles: { halign: 'right' as const, fontStyle: f.strong ? ('bold' as const) : ('normal' as const) } },
+      { content: f.pure, styles: { halign: 'right' as const, fontStyle: f.strong ? ('bold' as const) : ('normal' as const) } },
+      { content: f.amount, styles: { halign: 'right' as const, fontStyle: f.strong ? ('bold' as const) : ('normal' as const) } },
+    ]),
+    showFoot: 'lastPage',
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 1.8, textColor: DARK, lineColor: [233, 224, 203] },
+    headStyles: { fillColor: GOLD, textColor: [255, 255, 255], fontStyle: 'bold' },
+    footStyles: { fillColor: [252, 248, 238], textColor: DARK },
+    columnStyles: Object.fromEntries(
+      Array.from({ length: n }, (_, i) => [i, i === 0 ? { cellWidth: 8 } : i === 1 ? {} : { halign: 'right' as const }]),
+    ),
+    margin: { left: 14, right: 14 },
+  });
+  return (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY;
+}
+
+function drawWholesaleLedger(doc: jsPDF, inv: Invoice) {
+  const { rows, totals, side } = wholesaleLedger(inv);
+  const body = rows.map((r, i) => [
+    i + 1,
+    (r.kind === 'item' ? r.name : r.kind === 'payment' ? r.name.replace(/_/g, ' ').toUpperCase() : PDF_KIND_LABEL[r.kind]) +
+      (r.sub ? `\n${r.sub}` : ''),
+    r.weight && num(r.weight) ? num(r.weight).toFixed(3) : '-',
+    r.qty ?? '-',
+    r.touch && num(r.touch) ? String(num(r.touch)) : '-',
+    grams(r.pure),
+    money(r.amount),
+  ]);
+  const foot = totals.map((t) => {
+    const final = t.kind === 'closing' || t.kind === 'balance';
+    const label = (t.rate ? `${PDF_SUM_LABEL[t.kind]} (${t.rate}%)` : PDF_SUM_LABEL[t.kind]) + (final ? ` - ${sideText(side, 'Party to give', 'Shop to give')}` : '');
+    return { label, pure: t.pure === undefined ? '' : grams(t.pure), amount: t.amount === undefined ? '' : money(t.amount), strong: final || t.kind === 'billTotal' };
+  });
+  const y = ledgerPdfTable(doc, 64, body, foot);
+  if (inv.notes) {
+    doc.setFontSize(8.5);
+    doc.setTextColor(110, 100, 80);
+    doc.text(doc.splitTextToSize(`Notes: ${inv.notes}`, 180), 14, y + 7);
+  }
 }
 
 export function downloadInvoicePdf(inv: Invoice) {
@@ -306,4 +376,67 @@ export function downloadTablePdf(opts: {
     },
   });
   doc.save(opts.filename.endsWith('.pdf') ? opts.filename : `${opts.filename}.pdf`);
+}
+
+/** Purchase bill PDF: bought (pure 1) and returned metal / cash (pure 2), with the balance in pure and rupees. */
+export function downloadPurchasePdf(p: Purchase) {
+  const doc = new jsPDF({ unit: 'mm', format: 'a4' });
+  const w = doc.internal.pageSize.getWidth();
+  header(doc, 'PURCHASE BILL', undefined, p.seller_gstin);
+  doc.setTextColor(...DARK);
+  doc.setFontSize(9);
+  doc.setFont('helvetica', 'bold');
+  doc.text('NAME', 14, 39);
+  doc.text('BILL DETAILS', w / 2 + 10, 39);
+  doc.setFont('helvetica', 'normal');
+  doc.text([p.supplier_name, p.supplier_mobile ? `Mobile: ${p.supplier_mobile}` : ''].filter(Boolean), 14, 44);
+  doc.text(
+    [
+      `Purchase No: ${p.purchase_number}`,
+      `Date: ${formatDateTime(p.purchase_date)}`,
+      ...(p.supplier_gstin ? [`Supplier GSTIN: ${p.supplier_gstin}`] : []),
+      `Rate: Rs. ${formatAmount(p.silver_rate)}/g`,
+    ],
+    w / 2 + 10,
+    44,
+  );
+  const { rows, pureIn, pureOut, amountIn, amountOut, gst, igst, billTotal, side } = purchaseLedger(p);
+  const body = rows.map((r, i) => [
+    i + 1,
+    r.kind === 'cash' ? 'Cash' : r.kind === 'metal' ? `Return: ${r.name}` : r.name,
+    r.weight ? num(r.weight).toFixed(3) : '-',
+    r.touch ? String(num(r.touch)) : '-',
+    grams(r.pure),
+    money(r.amount),
+  ]);
+  const bal = num(p.balance_pure);
+  const y = ledgerPdfTable(
+    doc,
+    64,
+    body,
+    [
+      { label: 'Pure (bought)', pure: grams(pureIn), amount: money(amountIn) },
+      ...(gst > 0
+        ? [
+            { label: `${igst ? 'IGST' : 'GST'} (${num(p.gst_rate)}%)`, pure: '', amount: money(gst) },
+            { label: 'Bill Total', pure: grams(pureIn), amount: money(billTotal), strong: true },
+          ]
+        : []),
+      { label: 'Pure (returned)', pure: grams(-pureOut), amount: money(-amountOut) },
+      {
+        label: `Balance - ${sideText(side, 'Shop to give', 'Supplier to give')}`,
+        pure: grams(bal),
+        amount: money(num(p.balance_amount)),
+        strong: true,
+      },
+    ],
+    false,
+  );
+  if (p.notes) {
+    doc.setFontSize(8.5);
+    doc.setTextColor(110, 100, 80);
+    doc.text(doc.splitTextToSize(`Notes: ${p.notes}`, 180), 14, y + 7);
+  }
+  pdfFooter(doc, { createdByName: p.created_by_name ?? null });
+  doc.save(`${p.purchase_number}.pdf`);
 }

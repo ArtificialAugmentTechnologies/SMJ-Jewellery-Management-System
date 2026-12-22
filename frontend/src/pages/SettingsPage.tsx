@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { KeyRound, Palette, Pencil, Store, UserPlus, Users } from 'lucide-react';
+import { KeyRound, Palette, Pencil, Printer, Store, UserPlus, Users } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useTheme, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -9,6 +9,9 @@ import { saveStoreDetails, useStoreDetails, type StoreDetails } from '../lib/sto
 import type { Role } from '../lib/types';
 import { Badge, Button, Card, CardHeader, DataTable, InfoRow, Input, Modal, PageHeader, Select, cx } from '../components/ui';
 import { LanguageToggle } from '../components/layout/AppLayout';
+import { PaperSwitch } from '../components/billing/PrintBillButton';
+import { LabelSettingsFields } from '../components/BarcodeLabels';
+import { usePrintPrefs } from '../lib/print';
 
 interface UserRow {
   id: number;
@@ -29,7 +32,7 @@ export default function SettingsPage() {
 
   return (
     <div>
-      <PageHeader title={t('settings.title')} subtitle={t('settings.subtitle')} />
+      <PageHeader title={t('settings.title')} />
       <div className="grid gap-5 lg:grid-cols-2">
         <Card>
           <CardHeader title={t('settings.preferences')} icon={Palette} />
@@ -55,11 +58,36 @@ export default function SettingsPage() {
             </div>
           </div>
         </Card>
+        <PrintingCard />
         <ChangePassword />
         <StoreCard />
         {isAdmin && <UsersCard />}
       </div>
     </div>
+  );
+}
+
+/** Bill paper and sticker size for the printers on this computer. */
+function PrintingCard() {
+  const { t } = useI18n();
+  const { billPaper } = usePrintPrefs();
+  return (
+    <Card>
+      <CardHeader title={t('print.title')} subtitle={t('print.thisComputer')} icon={Printer} />
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <p className="text-sm font-medium text-ink">{t('print.billPaper')}</p>
+            <p className="text-xs text-muted">{t(`print.papers.${billPaper}`)}</p>
+          </div>
+          <PaperSwitch value={billPaper} />
+        </div>
+        <div className="border-t border-line pt-4">
+          <p className="mb-3 text-sm font-medium text-ink">{t('labels.title')}</p>
+          <LabelSettingsFields />
+        </div>
+      </div>
+    </Card>
   );
 }
 

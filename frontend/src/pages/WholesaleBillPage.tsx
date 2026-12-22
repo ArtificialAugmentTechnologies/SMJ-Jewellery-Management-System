@@ -37,7 +37,7 @@ export default function WholesaleBillPage() {
 
   return (
     <div>
-      <PageHeader title={t('wholesale.newBill')} subtitle={t('wholesale.newBillSubtitle')} />
+      <PageHeader title={t('wholesale.newBill')} />
       {owner && confirmed ? (
         <BillingFlow
           key={billKey}

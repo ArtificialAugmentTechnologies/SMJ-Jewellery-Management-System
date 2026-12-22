@@ -74,7 +74,7 @@ export async function issueDistribution(req: Request, res: Response) {
       if (unit?.stockUnit === 'gram') {
         throw badRequest('sold_by_weight', `"${unit.name}" is sold by weight and can't be distributed in pieces. Bill it instead.`);
       }
-      const product = await decrementStock(tx, item.product_id, item.quantity);
+      const product = await decrementStock(tx, item.product_id, item.quantity, '0', { ref: { type: 'distribution', id: dist.id } });
       // Gross = pieces x weight per piece; pure = gross x touch / 100.
       const weight = totalWeight(product.weight, item.quantity);
       const pure = item.touch ? pureFromGross(weight, item.touch) : null;
@@ -197,7 +197,8 @@ export async function settleDistribution(req: Request, res: Response) {
       }
       if (change.returned > 0) {
         anyReturn = true;
-        await incrementStock(tx, row.productId, change.returned);
+        // The pieces issued on this distribution come back with their own labels.
+        await incrementStock(tx, row.productId, change.returned, '0', { type: 'distribution', id });
         if (row.touch) {
           // Same per-piece weight and touch as when issued: returned pieces come off the silver balance.
           const gross = fromMilligrams((toMilligrams(row.weight) / BigInt(row.quantityIssued)) * BigInt(change.returned));

@@ -3,13 +3,19 @@ import { sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../config/db.js';
 import { parseBody, parseId, parseQuery, v } from '../middleware/validate.js';
-import { CATEGORIES, METALS, PAYMENT_METHODS } from '../models/schema.js';
+import { ALL_CATEGORIES, METALS, PAYMENT_METHODS } from '../models/schema.js';
 import { addPayment, createChildBill, createInvoice, getInvoiceDetail, updateInvoice } from '../services/invoiceService.js';
+
+/** Date a product was bought from another shop: null = not bought yet; never in the future (a day's slack for time zones). */
+export const externalPurchaseDate = z
+  .union([z.null(), z.coerce.date()])
+  .refine((d) => !d || d.getTime() <= Date.now() + 86_400_000, 'The purchase date cannot be in the future')
+  .optional();
 
 const itemSchema = z.object({
   product_id: z.coerce.number().int().positive().optional().nullable(),
   product_name: v.optionalText(150),
-  category: z.enum(CATEGORIES),
+  category: z.enum(ALL_CATEGORIES),
   metal: z.enum(METALS).default('gold'),
   description: v.optionalText(1000),
   weight: v.decimal(3, { positive: true, max: 100_000 }),
@@ -18,6 +24,12 @@ const itemSchema = z.object({
   discount: v.decimal(2, { max: 100_000_000 }).default('0'),
   /** Silver bills (shopkeeper / line member): purity % of the line; 100% when left out. */
   touch: v.decimal(2, { positive: true, max: 100 }).optional().nullable(),
+  /** Retail "Others" line: bought from another shop. Tracked internally, never returned with the bill. */
+  supplier_name: v.optionalText(150),
+  purchase_date: externalPurchaseDate,
+  external_purchase_id: z.coerce.number().int().positive().optional().nullable(),
+  /** Piece labels scanned for this line: those exact pieces go out of stock. */
+  piece_barcodes: z.array(v.barcode).max(10_000).optional(),
 });
 
 const paymentSchema = z.object({
@@ -30,7 +42,7 @@ const exchangeSchema = z.object({
   /** item = old jewellery; silver = pure silver given in exchange (gross × touch, valued at the rate). */
   kind: z.enum(['item', 'silver']).default('item'),
   item_name: z.string().trim().min(1, 'Enter the old item name').max(150),
-  category: z.enum(CATEGORIES).optional().nullable(),
+  category: z.enum(ALL_CATEGORIES).optional().nullable(),
   metal: z.enum(METALS).optional().nullable(),
   /** Shop product it matches (name only; stock is not changed). */
   product_id: z.coerce.number().int().positive().optional().nullable(),
@@ -39,11 +51,15 @@ const exchangeSchema = z.object({
   less_weight: v.decimal(3, { max: 100_000 }).default('0'),
   touch: v.decimal(2, { positive: true, max: 100 }),
   rate: v.decimal(2, { positive: true, max: 10_000_000 }),
+  /** Category Others: pieces received (the weight is for all of them together). */
+  quantity: v.int(1, 10_000).default(1),
+  /** Category Others: purity as marked or stated (925, 22K). */
+  purity: v.optionalText(20),
 });
 
-const GST_TYPES =['none', 'cgst_sgst', 'igst'] as const;
+export const GST_TYPES = ['none', 'cgst_sgst', 'igst'] as const;
 const GSTIN_RE = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
-const gstin = z
+export const gstin = z
   .string()
   .trim()
   .toUpperCase()
@@ -75,7 +91,7 @@ const baseInvoiceSchema = {
   /** Split payment, e.g. part cash + part UPI/GPay. Takes precedence over `payment`. */
   payments: z.array(paymentSchema).max(10).optional().nullable(),
   notes: v.optionalText(1000),
-  /** Bill date; defaults to now. May be a future date when the customer asks for one. */
+  /** Bill date; defaults to now. Today or up to 10 days back (never a future date). */
   invoice_date: v.dateTime,
   /** Old items the customer hands in; their value is deducted from the bill. */
   exchange_items: z.array(exchangeSchema).max(20).optional(),
@@ -245,7 +261,14 @@ const childBillSchema = z.object({
       z.discriminatedUnion('type', [
         z.object({ type: z.literal('silver'), gross_weight: v.decimal(3, { positive: true, max: 10_000_000 }), touch: v.decimal(2, { positive: true, max: 100 }), rate }),
         z.object({ type: z.literal('cash'), amount: v.decimal(2, { positive: true, max: 1_000_000_000 }), rate, method: z.enum(PAYMENT_METHODS).optional() }),
-        z.object({ type: z.literal('product'), product_id: z.coerce.number().int().positive(), quantity: v.int(1, 100_000), touch: v.decimal(2, { positive: true, max: 100 }), rate }),
+        // Pieces billed on this bill: valued as billed, so touch / rate are optional (and ignored).
+        z.object({
+          type: z.literal('product'),
+          product_id: z.coerce.number().int().positive(),
+          quantity: v.int(1, 100_000),
+          touch: v.decimal(2, { positive: true, max: 100 }).optional(),
+          rate: rate.optional(),
+        }),
       ]),
     )
     .max(50)

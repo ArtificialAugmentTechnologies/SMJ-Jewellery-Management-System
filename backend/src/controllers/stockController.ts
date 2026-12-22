@@ -99,6 +99,7 @@ const movementsSchema = z.object({
  * (a bill with no wholesale party). Wholesale distributions and party sales are left out.
  */
 const RETAIL_MOVEMENTS = sql`(m.movement_type = 'inward'
+  OR m.reference_type = 'scan'
   OR (m.reference_type = 'invoice' AND m.to_party_id IS NULL AND m.from_party_id IS NULL))`;
 const summarySchema = z.object({ scope: z.enum(['retail']).optional() });
 

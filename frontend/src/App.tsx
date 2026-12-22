@@ -26,6 +26,10 @@ const ReceiptPage = lazy(() => import('./pages/ReceiptPage'));
 const StatementPage = lazy(() => import('./pages/StatementPage'));
 const ChildBillPage = lazy(() => import('./pages/ChildBillPage'));
 const InvoiceEditPage = lazy(() => import('./pages/BillingPage').then((m) => ({ default: m.InvoiceEditPage })));
+const PurchasePage = lazy(() => import('./pages/PurchasePage'));
+const PurchaseDetailPage = lazy(() => import('./pages/PurchasePage').then((m) => ({ default: m.PurchaseDetailPage })));
+const ExternalPurchasesPage = lazy(() => import('./pages/ExternalPurchasesPage'));
+const ScanPage = lazy(() => import('./pages/ScanPage'));
 const ReportsPage = lazy(() => import('./pages/ReportsPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 
@@ -67,9 +71,13 @@ export default function App() {
                       <Route path="wholesale/bills/:id/child" element={<ChildBillPage />} />
                       <Route path="wholesale/receipts/:id" element={<ReceiptPage />} />
                       <Route path="wholesale/parties/:id/statement" element={<StatementPage />} />
+                      <Route path="purchase" element={<PurchasePage />} />
+                      <Route path="purchase/:id" element={<PurchaseDetailPage />} />
+                      <Route path="external-purchases" element={<ExternalPurchasesPage />} />
                       <Route path="customers" element={<CustomersPage />} />
                       <Route path="customers/:id" element={<CustomerDetailPage />} />
                       <Route path="products" element={<ProductsPage />} />
+                      <Route path="scan" element={<ScanPage />} />
                       <Route path="stock" element={<StockPage />} />
                       <Route path="gold-rate" element={<GoldRatePage />} />
                       <Route path="billing" element={<BillingPage />} />

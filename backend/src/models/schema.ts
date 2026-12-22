@@ -15,6 +15,7 @@ import {
   smallint,
   type AnyPgColumn,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 /** One old item taken in exchange, as stored on the invoice. */
 export interface ExchangeItemRow {
@@ -30,6 +31,10 @@ export interface ExchangeItemRow {
   touch: string;
   rate: string;
   amount: string;
+  /** Category Others only: pieces received (the weights are for all of them together). */
+  quantity?: number;
+  /** Category Others only: purity as marked or stated (925, 22K). The value is worked out from the touch. */
+  purity?: string | null;
 }
 
 const ts = (name: string) => timestamp(name, { withTimezone: true, mode: 'date' });
@@ -81,6 +86,33 @@ export const products = pgTable('products', {
   stockWeight: numeric('stock_weight', { precision: 12, scale: 3 }).notNull().default('0'),
   createdAt: ts('created_at').notNull().defaultNow(),
   updatedAt: ts('updated_at').notNull().defaultNow(),
+  /** Given by the database (SMJ00000001, ...); one per design and never changed, so printed labels stay valid. */
+  barcode: varchar('barcode', { length: 20 })
+    .notNull()
+    .unique()
+    .default(sql`('SMJ' || lpad(nextval('product_barcode_seq')::text, 8, '0'))`),
+});
+
+/**
+ * One row per piece of a product counted in pieces, each with its own barcode (SMJP00000001, ...).
+ * A database trigger keeps the pieces in stock equal to products.quantity; see stockService.
+ */
+export const productPieces = pgTable('product_pieces', {
+  id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
+  productId: integer('product_id')
+    .notNull()
+    .references(() => products.id, { onDelete: 'cascade' }),
+  barcode: varchar('barcode', { length: 20 })
+    .notNull()
+    .unique()
+    .default(sql`('SMJP' || lpad(nextval('piece_barcode_seq')::text, 8, '0'))`),
+  /** in_stock | out (sold, issued or scanned out). */
+  status: varchar('status', { length: 10 }).notNull().default('in_stock'),
+  /** Why it last went out (invoice | distribution | scan); kept when it comes back, to give the same piece out again. */
+  outReferenceType: varchar('out_reference_type', { length: 30 }),
+  outReferenceId: integer('out_reference_id'),
+  outAt: ts('out_at'),
+  createdAt: ts('created_at').notNull().defaultNow(),
 });
 
 export const wholesaleParties = pgTable('wholesale_parties', {
@@ -241,6 +273,8 @@ export const stockMovements = pgTable('stock_movements', {
   createdBy: integer('created_by').references(() => users.id),
   remarks: text('remarks'),
   createdAt: ts('created_at').notNull().defaultNow(),
+  /** The code scanned (referenceType 'scan'). */
+  barcode: varchar('barcode', { length: 20 }),
 });
 
 export const payments = pgTable('payments', {
@@ -252,6 +286,44 @@ export const payments = pgTable('payments', {
   paymentReference: varchar('payment_reference', { length: 120 }),
   receivedBy: integer('received_by').references(() => users.id),
   createdAt: ts('created_at').notNull().defaultNow(),
+});
+
+/** Retail "Others" line: bought from another shop for the customer. Internal only, never on the bill. */
+export const externalPurchases = pgTable('external_purchases', {
+  id: integer('id').primaryKey().generatedByDefaultAsIdentity(),
+  purchaseNumber: varchar('purchase_number', { length: 30 }).notNull().unique(),
+  invoiceId: integer('invoice_id').notNull().references(() => invoices.id, { onDelete: 'cascade' }),
+  invoiceItemId: integer('invoice_item_id').unique().references(() => invoiceItems.id, { onDelete: 'set null' }),
+  productName: varchar('product_name', { length: 150 }).notNull(),
+  supplierName: varchar('supplier_name', { length: 150 }).notNull(),
+  metal: varchar('metal', { length: 10 }).notNull(),
+  /** Per piece, as on the bill line. */
+  weight: numeric('weight', { precision: 10, scale: 3 }).notNull(),
+  quantity: integer('quantity').notNull(),
+  /** Empty while the product has not been bought yet (status pending). */
+  purchaseDate: ts('purchase_date'),
+  status: varchar('status', { length: 10 }).notNull().default('pending'),
+  notes: text('notes'),
+  createdBy: integer('created_by').references(() => users.id),
+  createdAt: ts('created_at').notNull().defaultNow(),
+  updatedAt: ts('updated_at').notNull().defaultNow(),
+});
+
+/** An old item from another shop taken in exchange: the details of its product (category Others). */
+export const productExchangeDetails = pgTable('product_exchange_details', {
+  productId: integer('product_id').primaryKey().references(() => products.id, { onDelete: 'cascade' }),
+  invoiceId: integer('invoice_id').notNull().references(() => invoices.id),
+  pieces: integer('pieces').notNull(),
+  /** Weights of all the pieces together, in grams. */
+  grossWeight: numeric('gross_weight', { precision: 12, scale: 3 }).notNull(),
+  lessWeight: numeric('less_weight', { precision: 12, scale: 3 }).notNull().default('0'),
+  netWeight: numeric('net_weight', { precision: 12, scale: 3 }).notNull(),
+  touch: numeric('touch', { precision: 5, scale: 2 }).notNull(),
+  purity: varchar('purity', { length: 20 }),
+  pureWeight: numeric('pure_weight', { precision: 14, scale: 4 }).notNull(),
+  rate: numeric('rate', { precision: 12, scale: 2 }).notNull(),
+  value: numeric('value', { precision: 14, scale: 2 }).notNull(),
+  receivedDate: ts('received_date').notNull(),
 });
 
 /** Shop details printed on bills (single row, id = 1). */
@@ -268,6 +340,13 @@ export const storeSettings = pgTable('store_settings', {
 
 /** Bullion = raw silver (or gold) kept and traded by weight. */
 export const CATEGORIES = ['Tumbler', 'Chain', 'Anklet', 'Ring', 'Bullion'] as const;
+/**
+ * Products from outside the shop's catalogue: bought from another shop for a customer (retail bill) or
+ * received in an old item exchange. Never chosen for stock inward / new products, so it is kept apart.
+ */
+export const OTHERS = 'Others' as const;
+export const ALL_CATEGORIES = [...CATEGORIES, OTHERS] as const;
+export const EXTERNAL_STATUSES = ['pending', 'purchased', 'delivered', 'completed'] as const;
 export const METALS = ['gold', 'silver'] as const;
 export const PARTY_TYPES = ['party', 'shopkeeper', 'line_member'] as const;
 export const USER_ROLES = ['admin', 'staff', 'party', 'shopkeeper', 'line_member'] as const;

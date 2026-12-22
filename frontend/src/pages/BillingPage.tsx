@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { Download, FileDown, Lock, Pencil, Printer, Wallet } from 'lucide-react';
+import { Download, FileDown, Lock, Pencil, Undo2, Wallet } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useMode, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -13,6 +13,8 @@ import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader, PageLoad
 import { PaymentBadge } from '../components/badges';
 import InvoiceView from '../components/billing/InvoiceView';
 import BillingFlow from '../components/billing/BillingFlow';
+import PrintBillButton from '../components/billing/PrintBillButton';
+import { PurchaseHistory } from './PurchasePage';
 
 interface ListResponse {
   data: InvoiceRow[];
@@ -22,7 +24,13 @@ interface ListResponse {
   sum_gst: string;
 }
 
+/** Billing History follows the mode: sales bills for Retail / Wholesale, purchase bills for Purchase. */
 export default function BillingPage() {
+  const { mode } = useMode();
+  return mode === 'purchase' ? <PurchaseHistory /> : <SalesHistory />;
+}
+
+function SalesHistory() {
   const { t, lang } = useI18n();
   const navigate = useNavigate();
   // Filters can be preset from the URL, e.g. a dashboard card links to /billing?type=retail.
@@ -204,27 +212,32 @@ export function InvoicePage() {
     }
   }
 
+  const paid = inv.payments.filter((p) => p.paymentMethod !== 'silver_account');
   return (
     <div>
       <div className="no-print mb-4 flex flex-wrap items-center gap-2">
-        <Button icon={Printer} onClick={() => window.print()}>
-          {t('common.print')}
-        </Button>
+        <PrintBillButton />
         <Button variant="secondary" icon={Download} onClick={() => downloadInvoicePdf(inv)}>
           {t('common.downloadPdf')}
         </Button>
         {/* Silver bill: never edited; payments, silver returns and adjustments go on its own account. */}
         {inv.silverBill ? (
-          <Button variant="outline" icon={Wallet} onClick={() => navigate(`/wholesale/bills/${inv.id}`)}>
-            {t('billAccount.open')}
-          </Button>
+          <>
+            <Button variant="outline" icon={Wallet} onClick={() => navigate(`/wholesale/bills/${inv.id}`)}>
+              {t('billAccount.open')}
+            </Button>
+            {/* Pieces brought back (e.g. 5 of 10 chains): a child bill on the parent, back into stock. */}
+            <Button variant="outline" icon={Undo2} onClick={() => navigate(`/wholesale/bills/${inv.parentInvoiceId ?? inv.id}/child?return=product`)}>
+              {t('childBill.returnProducts')}
+            </Button>
+          </>
         ) : (
           balance > 0 && (
             <Button
               variant="outline"
               icon={Wallet}
               onClick={() => {
-                setAmount(balance.toFixed(2));
+                setAmount(String(Number(balance.toFixed(2))));
                 setPayOpen(true);
               }}
             >
@@ -248,21 +261,24 @@ export function InvoicePage() {
       </div>
       <InvoiceView invoice={inv} />
 
-      <Card className="no-print mt-5">
-        <CardHeader title={t('payment.history')} />
-        <DataTable
-          rows={inv.payments}
-          rowKey={(r) => r.id}
-          empty={t('payment.noPayments')}
-          columns={[
-            { key: 'd', header: t('common.date'), render: (r) => formatDateTime(r.paymentDate, lang) },
-            { key: 'm', header: t('payment.method'), render: (r) => t(`paymentMethods.${r.paymentMethod}`) },
-            { key: 'r', header: t('payment.reference'), render: (r) => r.paymentReference ?? '—', hideSm: true },
-            { key: 'u', header: t('stock.recordedBy'), render: (r) => r.receivedByName ?? '—', hideSm: true },
-            { key: 'a', header: t('invoice.amount'), align: 'right', render: (r) => <span className="tabular font-medium">{formatMoney(r.amount)}</span> },
-          ]}
-        />
-      </Card>
+      {/* Money actually taken (a balance carried on the silver account is already in the bill above). */}
+      {(!inv.silverBill || paid.length > 0) && (
+        <Card className="no-print mt-5">
+          <CardHeader title={t('payment.history')} />
+          <DataTable
+            rows={paid}
+            rowKey={(r) => r.id}
+            empty={t('payment.noPayments')}
+            columns={[
+              { key: 'd', header: t('common.date'), render: (r) => formatDateTime(r.paymentDate, lang) },
+              { key: 'm', header: t('payment.method'), render: (r) => t(`paymentMethods.${r.paymentMethod}`) },
+              { key: 'r', header: t('payment.reference'), render: (r) => r.paymentReference ?? '—', hideSm: true },
+              { key: 'u', header: t('stock.recordedBy'), render: (r) => r.receivedByName ?? '—', hideSm: true },
+              { key: 'a', header: t('invoice.amount'), align: 'right', render: (r) => <span className="tabular font-medium">{formatMoney(r.amount)}</span> },
+            ]}
+          />
+        </Card>
+      )}
 
       <Modal
         open={payOpen}

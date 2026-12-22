@@ -27,6 +27,10 @@ const REPORTS = [
   'silver-balance',
   'silver-ledger',
   'settlements',
+  'purchase-register',
+  'purchase-daily',
+  'purchase-suppliers',
+  'purchase-items',
 ] as const;
 type ReportName = (typeof REPORTS)[number];
 
@@ -45,19 +49,23 @@ const ONLY: Partial<Record<ReportName, Mode>> = {
   settlements: 'wholesale',
 };
 
+/** Purchase mode has only these reports (silver bought from suppliers); sales reports are hidden there. */
+const PURCHASE_REPORTS: ReportName[] = ['purchase-register', 'purchase-daily', 'purchase-suppliers', 'purchase-items'];
+const isPurchaseReport = (r: ReportName) => PURCHASE_REPORTS.includes(r);
+
 /** Reports about stock issued to and returned by parties: shown only with stock distributions on. */
 const DISTRIBUTION_REPORTS = new Set<ReportName>(['stock-outward', 'returned-items']);
 
 const MONEY = new Set([
   'gst_amount', 'retail_total', 'wholesale_total', 'discount', 'grand_total', 'amount_paid', 'to_silver_account', 'gold_amount',
-  'making_charges', 'gold_rate', 'total_amount', 'unit_price', 'balance', 'cash_received', 'amount', 'silver_rate',
+  'making_charges', 'gold_rate', 'total_amount', 'unit_price', 'balance', 'cash_received', 'amount', 'silver_rate', 'balance_amount',
 ]);
-const WEIGHT = new Set(['total_weight', 'pure_weight', 'weight', 'gross_weight', 'gross_given', 'gross_received', 'pure_given', 'pure_received', 'pure_outstanding']);
-const DATES = new Set(['invoice_date', 'movement_date', 'entry_date', 'settled_at']);
-const INTS = new Set(['invoices', 'quantity']);
+const WEIGHT = new Set(['total_weight', 'pure_weight', 'weight', 'gross_weight', 'gross_given', 'gross_received', 'pure_given', 'pure_received', 'pure_outstanding', 'pure_in', 'pure_out', 'balance_pure']);
+const DATES = new Set(['invoice_date', 'movement_date', 'entry_date', 'settled_at', 'purchase_date']);
+const INTS = new Set(['invoices', 'quantity', 'purchases']);
 const isNumeric = (c: string) => MONEY.has(c) || WEIGHT.has(c) || INTS.has(c);
 /** Data used for links only; never shown as a column or exported. */
-const HIDDEN = new Set(['bill_refs']);
+const HIDDEN = new Set(['bill_refs', 'purchase_id']);
 /** Long free text that may wrap; every other value stays on one line. */
 const FREE_TEXT = new Set(['remarks', 'notes', 'supplier_details', 'description']);
 
@@ -73,12 +81,15 @@ export default function ReportsPage() {
   // A link may open a given report, e.g. /reports?report=silver-balance from the Dashboard.
   const [params] = useSearchParams();
   const linked = params.get('report') as ReportName | null;
-  const [report, setReport] = useState<ReportName>(linked && (REPORTS as readonly string[]).includes(linked) ? linked : 'daily-sales');
+  // Sales reports follow the Retail / Wholesale switch; Purchase mode has its own reports.
+  const { mode: type } = useMode();
+  const available = type === 'purchase'
+    ? PURCHASE_REPORTS
+    : REPORTS.filter((r) => !isPurchaseReport(r) && (!ONLY[r] || ONLY[r] === type) && (FEATURES.stockDistribution || !DISTRIBUTION_REPORTS.has(r)));
+  const defaultReport: ReportName = type === 'purchase' ? 'purchase-register' : 'daily-sales';
+  const [report, setReport] = useState<ReportName>(linked && available.includes(linked) ? linked : defaultReport);
   const [from, setFrom] = useState(toDateInput(monthStart));
   const [to, setTo] = useState(toDateInput());
-  // Sales reports follow the Retail / Wholesale switch.
-  const { mode: type } = useMode();
-  const available = REPORTS.filter((r) => (!ONLY[r] || ONLY[r] === type) && (FEATURES.stockDistribution || !DISTRIBUTION_REPORTS.has(r)));
   const [mobile, setMobile] = useState('');
   const debouncedMobile = useDebounced(mobile);
   const [rows, setRows] = useState<Row[] | null>(null);
@@ -87,9 +98,9 @@ export default function ReportsPage() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const requestId = useRef(0);
 
-  // Back to the defaults: Daily Sales for this month so far.
+  // Back to the defaults: the first report of this mode for this month so far.
   function clearFilters() {
-    setReport('daily-sales');
+    setReport(defaultReport);
     setFrom(toDateInput(monthStart));
     setTo(toDateInput());
     setMobile('');
@@ -97,7 +108,7 @@ export default function ReportsPage() {
 
   // Switching mode: leave a report that the new mode does not have.
   useEffect(() => {
-    if (ONLY[report] && ONLY[report] !== type) setReport('daily-sales');
+    if (!available.includes(report)) setReport(defaultReport);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [type]);
 
@@ -126,7 +137,7 @@ export default function ReportsPage() {
 
   // The report loads as soon as it is picked, or the dates / mode change: no button needed.
   useEffect(() => {
-    if (ONLY[report] && ONLY[report] !== type) return; // the mode effect is about to switch the report
+    if (!available.includes(report)) return; // the mode effect is about to switch the report
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [report, from, to, type, debouncedMobile]);
@@ -144,6 +155,12 @@ export default function ReportsPage() {
   /** Table cell: the person's name opens their (first) bill; each bill number opens that bill. */
   const renderCell = (c: string, r: Row) => {
     const refs = billRefs(r);
+    if (c === 'purchase_number' && r.purchase_id)
+      return (
+        <button type="button" onClick={() => navigate(`/purchase/${r.purchase_id}`)} className="whitespace-nowrap font-medium text-gold-700 hover:underline dark:text-gold-300">
+          {String(r[c])}
+        </button>
+      );
     if (c === 'payment_status') return <PaymentBadge status={r[c] as 'paid' | 'partial' | 'unpaid'} />;
     if (c === 'name' && refs.length)
       return (

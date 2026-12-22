@@ -1,32 +1,58 @@
 import { useState, type FormEvent } from 'react';
-import { Info, Pencil, Plus } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Barcode as BarcodeIcon, Info, Pencil, Plus, Printer, Trash2 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
-import { formatDateTime, formatMoney, num } from '../lib/format';
-import { CATEGORIES, METALS, STOCK_UNITS, byWeight, type Category, type Metal, type Movement, type Product, type StockUnit } from '../lib/types';
-import { Alert, Badge, Button, Card, DataTable, Input, Modal, PageHeader, Select, Spinner, Textarea } from '../components/ui';
+import { formatDate, formatDateTime, formatMoney, num } from '../lib/format';
+import { CATEGORIES, METALS, OTHERS, STOCK_UNITS, byWeight, type Category, type Metal, type Movement, type Product, type StockUnit } from '../lib/types';
+import { Alert, Badge, Button, Card, DataTable, type Column, Input, Modal, PageHeader, Select, Spinner, Textarea } from '../components/ui';
 import { MovementBadge } from '../components/badges';
+import { BarcodeModal, ProductBarcode } from '../components/BarcodeLabels';
 
 export default function ProductsPage() {
-  const { t } = useI18n();
+  const { t, te, lang } = useI18n();
   const { isAdmin } = useAuth();
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
+  // When the product was added: '' = any time, else a number of days back (0 = today).
+  const [added, setAdded] = useState('');
+  const [sort, setSort] = useState<'name' | 'newest'>('name');
   const debounced = useDebounced(search);
   const [editing, setEditing] = useState<Product | 'new' | null>(null);
   const [viewing, setViewing] = useState<Product | null>(null);
-  const { data, loading, reload } = useAsync(
-    () => api.get<{ data: Product[] }>('/products', { search: debounced, category }).then((r) => r.data),
-    [debounced, category],
-  );
+  const [labelsFor, setLabelsFor] = useState<Product | null>(null);
+  const { data, loading, error, reload } = useAsync(() => {
+    let addedFrom: string | undefined;
+    if (added !== '') {
+      // From local midnight, N days back, so "Today" means this shop's today.
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() - Number(added));
+      addedFrom = d.toISOString();
+    }
+    // A date filter is for finding new products: list the latest first.
+    const order = added !== '' ? 'newest' : sort;
+    return api.get<{ data: Product[] }>('/products', { search: debounced, category, added_from: addedFrom, sort: order }).then((r) => r.data);
+  }, [debounced, category, added, sort]);
+  // The Others filter: items received in an old item exchange, with how each was weighed and valued.
+  const grams = (v: unknown) => <span className="tabular whitespace-nowrap">{num(v).toFixed(3)} g</span>;
+  const othersColumns: Column<Product>[] = [
+    { key: 'xg', header: t('others.grossWeight'), align: 'right', render: (r) => grams(r.exchange?.grossWeight) },
+    { key: 'xn', header: t('exchange.netWeight'), align: 'right', render: (r) => grams(r.exchange?.netWeight), hideSm: true },
+    { key: 'xu', header: t('others.purityShort'), render: (r) => r.exchange?.purity || '—', hideSm: true },
+    { key: 'xt', header: t('exchange.touch'), align: 'right', render: (r) => `${num(r.exchange?.touch)}%`, hideSm: true },
+    { key: 'xp', header: t('silver.pureWeight'), align: 'right', render: (r) => grams(r.exchange?.pureWeight), hideSm: true },
+    { key: 'xr', header: t('exchange.rate'), align: 'right', render: (r) => formatMoney(r.exchange?.rate ?? 0), hideSm: true },
+    { key: 'xv', header: t('exchange.value'), align: 'right', render: (r) => <span className="font-medium">{formatMoney(r.exchange?.value ?? 0)}</span> },
+    { key: 'xd', header: t('others.receivedDate'), render: (r) => <span className="whitespace-nowrap">{r.exchange ? formatDate(r.exchange.receivedDate, lang) : '—'}</span>, hideSm: true },
+  ];
 
   return (
     <div>
       <PageHeader
         title={t('products.title')}
-        subtitle={t('products.subtitle')}
         actions={
           isAdmin && (
             <Button icon={Plus} onClick={() => setEditing('new')}>
@@ -43,10 +69,40 @@ export default function ProductsPage() {
             value={category}
             onChange={(e) => setCategory(e.target.value)}
             placeholder={t('products.allCategories')}
-            options={CATEGORIES.map((c) => ({ value: c, label: t(`categories.${c}`) }))}
+            options={[...CATEGORIES, OTHERS].map((c) => ({ value: c, label: t(`categories.${c}`) }))}
             wrapClassName="w-full sm:w-52"
           />
+          <Select
+            aria-label={t('products.addedFilter')}
+            value={added}
+            onChange={(e) => setAdded(e.target.value)}
+            placeholder={t('products.addedAny')}
+            options={[
+              { value: '0', label: t('products.addedToday') },
+              { value: '7', label: t('products.addedDays', { days: 7 }) },
+              { value: '30', label: t('products.addedDays', { days: 30 }) },
+            ]}
+            wrapClassName="w-full sm:w-44"
+          />
+          {added === '' && (
+            <Select
+              aria-label={t('products.sortBy')}
+              value={sort}
+              onChange={(e) => setSort(e.target.value as 'name' | 'newest')}
+              options={[
+                { value: 'name', label: t('products.sortName') },
+                { value: 'newest', label: t('products.sortNewest') },
+              ]}
+              wrapClassName="w-full sm:w-44"
+            />
+          )}
         </div>
+        {/* A failed load must not look like an empty shop. */}
+        {!!error && (
+          <div className="mb-4">
+            <Alert tone="error">{te(error)}</Alert>
+          </div>
+        )}
         <DataTable
           rows={data ?? []}
           loading={loading && !data}
@@ -61,16 +117,19 @@ export default function ProductsPage() {
                 <div>
                   <p className="font-medium">{r.productName}</p>
                   {r.description && <p className="max-w-xs truncate text-xs text-muted">{r.description}</p>}
+                  <p className="font-mono text-xs text-muted">
+                    {r.barcode} · {t('products.addedOn', { date: formatDate(r.createdAt, lang) })}
+                  </p>
                 </div>
               ),
             },
-            { key: 'c', header: t('items.category'), render: (r) => t(`categories.${r.category}`) },
+            ...(category === OTHERS ? [] : [{ key: 'c', header: t('items.category'), render: (r: Product) => t(`categories.${r.category}`) }]),
             { key: 'm', header: t('items.metal'), render: (r) => <Badge tone={r.metal === 'gold' ? 'gold' : 'slate'}>{t(`metals.${r.metal}`)}</Badge>, hideSm: true },
-            {
+            ...(category === OTHERS ? [] : [{
               key: 'w',
               header: t('items.weightPerPiece'),
-              align: 'right',
-              render: (r) =>
+              align: 'right' as const,
+              render: (r: Product) =>
                 byWeight(r) ? (
                   // Sold by weight: no fixed piece weight.
                   <Badge tone="green">{t('products.soldBy_gram')}</Badge>
@@ -80,7 +139,7 @@ export default function ProductsPage() {
                     <p className="text-xs text-muted">{t('products.perPiece')}</p>
                   </div>
                 ),
-            },
+            }]),
             {
               key: 'q',
               header: t('products.inStock'),
@@ -108,12 +167,12 @@ export default function ProductsPage() {
                   </div>
                 ),
             },
-            {
+            ...(category === OTHERS ? othersColumns : [{
               key: 'p',
               header: t('products.purchasePrice'),
-              align: 'right',
+              align: 'right' as const,
               hideSm: true,
-              render: (r) =>
+              render: (r: Product) =>
                 byWeight(r) ? (
                   <div>
                     <p>{formatMoney(r.purchasePrice)}</p>
@@ -129,28 +188,39 @@ export default function ProductsPage() {
                     </p>
                   </div>
                 ),
+            }]),
+            {
+              key: 'a',
+              header: '',
+              align: 'right',
+              render: (r) => (
+                <div className="flex justify-end">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setLabelsFor(r);
+                    }}
+                    className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-ink"
+                    aria-label={t('barcode.generate')}
+                    title={t('barcode.generate')}
+                  >
+                    <BarcodeIcon className="h-4 w-4" />
+                  </button>
+                  {isAdmin && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditing(r);
+                      }}
+                      className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-ink"
+                      aria-label={t('common.edit')}
+                    >
+                      <Pencil className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+              ),
             },
-            ...(isAdmin
-              ? [
-                  {
-                    key: 'a',
-                    header: '',
-                    align: 'right' as const,
-                    render: (r: Product) => (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setEditing(r);
-                        }}
-                        className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-ink"
-                        aria-label={t('common.edit')}
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </button>
-                    ),
-                  },
-                ]
-              : []),
           ]}
         />
       </Card>
@@ -163,7 +233,15 @@ export default function ProductsPage() {
           reload();
         }}
       />
-      <ProductMovementsModal product={viewing} onClose={() => setViewing(null)} />
+      <ProductMovementsModal
+        product={viewing}
+        onClose={() => setViewing(null)}
+        onPrintLabel={(p) => {
+          setViewing(null);
+          setLabelsFor(p);
+        }}
+      />
+      {labelsFor && <BarcodeModal product={labelsFor} onClose={() => setLabelsFor(null)} />}
     </div>
   );
 }
@@ -210,6 +288,21 @@ function ProductFormModal({ product, open, onClose, onSaved }: { product: Produc
     }
   }
 
+  /** Deletes a product added by mistake; the server refuses one that has bills or stock history. */
+  async function remove() {
+    if (!product || !window.confirm(t('products.deleteConfirm', { name: product.productName }))) return;
+    setSaving(true);
+    try {
+      await api.delete(`/products/${product.id}`);
+      notify(t('products.deleted'));
+      onSaved();
+    } catch (err) {
+      notify(te(err), 'error');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <Modal
       open={open}
@@ -217,6 +310,11 @@ function ProductFormModal({ product, open, onClose, onSaved }: { product: Produc
       title={product ? t('products.edit') : t('products.add')}
       footer={
         <>
+          {product && product.category !== OTHERS && (
+            <Button variant="danger" icon={Trash2} onClick={remove} disabled={saving} className="mr-auto">
+              {t('common.delete')}
+            </Button>
+          )}
           <Button variant="outline" onClick={onClose}>
             {t('common.cancel')}
           </Button>
@@ -232,8 +330,10 @@ function ProductFormModal({ product, open, onClose, onSaved }: { product: Produc
           label={t('items.category')}
           required
           value={form.category}
+          // Others marks items received in an exchange; it is not given or taken away by hand.
+          disabled={form.category === OTHERS}
           onChange={(e) => setForm({ ...form, category: e.target.value as Category })}
-          options={CATEGORIES.map((c) => ({ value: c, label: t(`categories.${c}`) }))}
+          options={(form.category === OTHERS ? [OTHERS] : CATEGORIES).map((c) => ({ value: c, label: t(`categories.${c}`) }))}
         />
         <Select
           label={t('items.metal')}
@@ -270,7 +370,7 @@ function ProductFormModal({ product, open, onClose, onSaved }: { product: Produc
   );
 }
 
-function ProductMovementsModal({ product, onClose }: { product: Product | null; onClose: () => void }) {
+function ProductMovementsModal({ product, onClose, onPrintLabel }: { product: Product | null; onClose: () => void; onPrintLabel: (p: Product) => void }) {
   const { t, lang } = useI18n();
   const { data, loading } = useAsync(
     () =>
@@ -294,6 +394,42 @@ function ProductMovementsModal({ product, onClose }: { product: Product | null; 
               {t('products.inStock')}: {data.quantity}
             </Badge>
           </div>
+          <div className="mb-4 flex flex-wrap items-center gap-4">
+            <ProductBarcode code={data.barcode} />
+            <Button variant="outline" icon={Printer} onClick={() => onPrintLabel(data)}>
+              {t('barcode.print')}
+            </Button>
+          </div>
+          {/* Received in an old item exchange: how it was weighed and valued, and on which bill. */}
+          {data.exchange && (
+            <dl className="tabular mb-4 grid grid-cols-2 gap-3 rounded-xl bg-surface-2/70 p-4 text-sm sm:grid-cols-5">
+              {(
+                [
+                  [t('others.pieces'), data.exchange.pieces],
+                  [t('others.grossWeight'), `${num(data.exchange.grossWeight).toFixed(3)} g`],
+                  [t('exchange.lessWeight'), `${num(data.exchange.lessWeight).toFixed(3)} g`],
+                  [t('exchange.netWeight'), `${num(data.exchange.netWeight).toFixed(3)} g`],
+                  [t('others.purity'), data.exchange.purity || '—'],
+                  [t('exchange.touch'), `${num(data.exchange.touch)}%`],
+                  [t('silver.pureWeight'), `${num(data.exchange.pureWeight).toFixed(3)} g`],
+                  [t('exchange.rate'), formatMoney(data.exchange.rate)],
+                  [t('exchange.value'), formatMoney(data.exchange.value)],
+                  [t('others.receivedDate'), formatDate(data.exchange.receivedDate, lang)],
+                  [
+                    t('others.receivedOn'),
+                    <Link key="bill" to={`/billing/${data.exchange.invoiceId}`} className="text-gold-700 hover:underline dark:text-gold-300">
+                      {data.exchange.invoiceNumber}
+                    </Link>,
+                  ],
+                ] as const
+              ).map(([label, value]) => (
+                <div key={label}>
+                  <dt className="text-xs text-muted">{label}</dt>
+                  <dd className="mt-0.5 font-medium text-ink">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
           <h3 className="mb-2 text-sm font-semibold text-ink">{t('products.movements')}</h3>
           <DataTable
             rows={data.movements}

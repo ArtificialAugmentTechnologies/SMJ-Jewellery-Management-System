@@ -5,7 +5,7 @@ import { getDb, type DbOrTx } from '../config/db.js';
 import { parseBody, parseId, parseQuery, v } from '../middleware/validate.js';
 import { SILVER_DEBITS, wholesaleSettlements } from '../models/schema.js';
 import { addSilverEntry, billBalance, billGroupFilter, lockParty, rootBillId, silverBalance } from '../services/silverService.js';
-import { getInvoiceDetail, rawSilverInward, silverRateOn } from '../services/invoiceService.js';
+import { getInvoiceDetail, rawSilverInward, returnableProducts, silverRateOn } from '../services/invoiceService.js';
 import { badRequest, conflict, forbidden, notFound } from '../utils/errors.js';
 import { fromMilligrams, fromPaise, toMilligrams, toPaise } from '../utils/money.js';
 import { explainCash, explainGross, fromPureUnits, pureFromCash, pureFromGross, toPureUnits, valueOfPure } from '../utils/silver.js';
@@ -193,8 +193,8 @@ export async function rateOnDate(req: Request, res: Response) {
 
 /** The bill must be a silver bill (it opened a pure-silver balance) of this party. */
 async function assertSilverBill(db: DbOrTx, invoiceId: number, partyId?: number) {
-  const r = await db.execute<{ party_id: number; invoice_number: string }>(sql`
-    SELECT l.party_id, i.invoice_number
+  const r = await db.execute<{ party_id: number; invoice_number: string; bill_day: string }>(sql`
+    SELECT l.party_id, i.invoice_number, ((l.entry_date AT TIME ZONE 'Asia/Kolkata')::date)::text AS bill_day
     FROM silver_ledger l JOIN invoices i ON i.id = l.invoice_id
     WHERE l.invoice_id = ${invoiceId} AND l.entry_type = 'bill'
     LIMIT 1
@@ -295,6 +295,8 @@ export async function getBillAccount(req: Request, res: Response) {
       invoice: await getInvoiceDetail(db, root),
       summary: await billSummary(root),
       children: await childBills(root),
+      // Pieces billed on this bill group and how many can still come back.
+      returnable: await returnableProducts(db, root),
       entries: await ledgerRows(sql`l.invoice_id IN (SELECT id FROM invoices WHERE id = ${root} OR parent_invoice_id = ${root})`),
     },
   });
@@ -341,6 +343,12 @@ export async function addBillEntry(req: Request, res: Response) {
           ? pureFromGross(body.gross_weight, body.touch)
           : toPureUnits(body.pure_weight);
     const date = body.date ?? new Date();
+    // Nothing can be paid or returned on a bill before the day it was made: the receipt's
+    // "balance before" would be wrong and the account would show money before the bill.
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(date);
+    if (day < bill.bill_day) {
+      throw badRequest('date_before_bill', `This bill is dated ${bill.bill_day}. An entry on it cannot be dated earlier.`, { billDate: bill.bill_day });
+    }
     const returnRate = body.type === 'return' ? await rateForReturn(tx, body.silver_rate, date) : null;
     const result = await addSilverEntry(tx, {
       partyId: bill.party_id,

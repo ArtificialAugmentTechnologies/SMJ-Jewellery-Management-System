@@ -47,7 +47,6 @@ export function PartyBills({ partyId }: { partyId: number }) {
             render: (r) => (
               <div>
                 <p className="font-medium">{r.invoice_number}</p>
-                {num(r.children) > 0 && <p className="text-xs text-muted">{t('childBill.count', { count: num(r.children) })}</p>}
               </div>
             ),
           },

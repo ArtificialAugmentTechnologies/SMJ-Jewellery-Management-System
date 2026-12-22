@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
-import { ArrowDownLeft, ArrowUpRight, Coins, Package, Plus, Save, Trash2 } from 'lucide-react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { ArrowDownLeft, ArrowUpRight, Coins, Package, Plus, Save, ShoppingBag, Trash2, Undo2 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useRate, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
@@ -9,24 +9,29 @@ import { formatMoney, num, toDateTimeInput } from '../lib/format';
 import { paiseToNumber } from '../lib/money';
 import { formatGrams, formatKg, perGramFromKg, perKgFromGram, pureFromCash, pureFromGross, pureToGrams, toGrams, valueOfPure } from '../lib/silver';
 import { localName } from '../lib/transliterate';
-import { PAYMENT_METHODS, byWeight, type BillGroupSummary, type Invoice, type PaymentMethod, type Product } from '../lib/types';
+import { minBillDate } from '../lib/billDate';
+import { PAYMENT_METHODS, byWeight, type BillGroupSummary, type Invoice, type PaymentMethod, type Product, type ReturnableProduct } from '../lib/types';
 import { Alert, Button, Card, CardHeader, Input, PageHeader, PageLoader, Select, UnitToggle } from '../components/ui';
 
 type Taken = { key: number; product_id: string; quantity: string; weight: string; touch: string };
 type Returned =
   | { key: number; type: 'silver'; gross: string; unit: 'kg' | 'g'; touch: string; rate: string }
   | { key: number; type: 'cash'; amount: string; rate: string; method: PaymentMethod }
-  | { key: number; type: 'product'; product_id: string; quantity: string; touch: string; rate: string };
+  | { key: number; type: 'product'; product_id: string; quantity: string };
 
 let seq = 1;
-/** Rupee value of pure silver (0.1 mg units) at a rate per gram. */
 /** Rupee value of pure silver (0.1 mg units) at a rate per KG (same rounding as the server). */
 const valueOf = (pure: bigint, rateKg: string) => paiseToNumber(valueOfPure(pure, perGramFromKg(rateKg)));
+/** Half-up a × b ÷ c on bigints (same as the server). */
+const share = (a: bigint, b: bigint, c: bigint) => (c === 0n ? 0n : (2n * a * b + c) / (2n * c));
+const scaled = (v: string, places: number) => BigInt(Math.round(num(v) * 10 ** places));
 
 /**
  * A child bill on a later visit, linked to the parent bill (which never changes):
  *  A. silver / products taken  (Stock Outward; adds to both balances)
- *  B. returned: pure silver (Stock Inward), cash (no stock), or product pieces (back into stock)
+ *  B. returned: pure silver (Stock Inward), cash (no stock), or product pieces billed on this bill
+ *     (back into stock, valued exactly as they were billed; never more pieces than are left)
+ * Opened with ?return=product, it starts with a product return line.
  */
 export default function ChildBillPage() {
   const { id } = useParams();
@@ -34,18 +39,24 @@ export default function ChildBillPage() {
   const notify = useToast();
   const navigate = useNavigate();
   const { rate } = useRate();
+  const [params] = useSearchParams();
   const today = rate ? String(Number(rate.silverRatePerGram)) : '';
-  const { data } = useAsync(
-    () => api.get<{ data: { invoice: Invoice; summary: BillGroupSummary } }>(`/wholesale/bills/${id}`).then((r) => r.data),
+  const { data, error } = useAsync(
+    () =>
+      api
+        .get<{ data: { invoice: Invoice; summary: BillGroupSummary; returnable: ReturnableProduct[] } }>(`/wholesale/bills/${id}`)
+        .then((r) => r.data),
     [id],
   );
-  const { data: products } = useAsync(
+  const { data: products, error: productsError } = useAsync(
     () => api.get<{ data: Product[] }>('/products', { limit: 500 }).then((r) => r.data.filter((p) => p.metal === 'silver')),
     [],
   );
   const [date, setDate] = useState(toDateTimeInput());
   const [taken, setTaken] = useState<Taken[]>([]);
-  const [returned, setReturned] = useState<Returned[]>([]);
+  const [returned, setReturned] = useState<Returned[]>(() =>
+    params.get('return') === 'product' ? [{ key: seq++, type: 'product', product_id: '', quantity: '1' }] : [],
+  );
   const [saving, setSaving] = useState(false);
   // Returns are valued at the silver rate that applied on the bill date (per KG), editable per line.
   const [dayRateKg, setDayRateKg] = useState('');
@@ -62,9 +73,22 @@ export default function ChildBillPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dayKey]);
 
+  // Show why the page cannot open instead of loading for ever.
+  if (error || productsError) {
+    return (
+      <div className="space-y-3">
+        <PageHeader title={t('childBill.title')} />
+        <Alert tone="error">{te(error ?? productsError)}</Alert>
+      </div>
+    );
+  }
   if (!data || !products) return <PageLoader />;
-  const { invoice: parent, summary } = data;
+  const { invoice: parent, summary, returnable } = data;
   const productOf = (pid: string) => products.find((p) => p.id === Number(pid));
+  const billedOf = (pid: string) => returnable.find((b) => b.product_id === Number(pid));
+  // Pieces of each product asked for on earlier lines of this form (to split what is left in order).
+  const earlierPieces = (index: number, pid: string) =>
+    returned.slice(0, index).reduce((a, x) => a + (x.type === 'product' && x.product_id === pid ? Math.max(Math.floor(num(x.quantity)), 0) : 0), 0);
 
   // Section A: gross = weight × pieces (grams for raw silver); pure = gross × touch ÷ 100; ₹ = gross × today's rate.
   const takenCalc = taken.map((l) => {
@@ -74,9 +98,26 @@ export default function ChildBillPage() {
     return { gross, pure, amount: gross * num(today) };
   });
   // Section B: silver and products valued at the rate entered; cash converted at it.
-  const returnedCalc = returned.map((r) => {
+  const returnedCalc = returned.map((r, i) => {
     if (r.type === 'cash') return { gross: 0, pure: pureFromCash(r.amount, perGramFromKg(r.rate)), value: num(r.amount) };
-    const gross = r.type === 'silver' ? num(toGrams(r.gross, r.unit)) : num(productOf(r.product_id)?.weight) * num(r.quantity || '0');
+    if (r.type === 'product') {
+      // Their share of what is still to come back, as billed (the server does the same).
+      const b = billedOf(r.product_id);
+      const before = b ? b.remaining_qty - earlierPieces(i, r.product_id) : 0;
+      const q = Math.max(Math.floor(num(r.quantity)), 0);
+      if (!b || before <= 0 || q <= 0 || q > before) return { gross: 0, pure: 0n, value: 0 };
+      // Earlier lines of this form take their share first.
+      const taken = earlierPieces(i, r.product_id);
+      const left = BigInt(b.remaining_qty);
+      const leftAfter = (x: bigint) => x - share(x, BigInt(taken), left);
+      const qq = BigInt(q);
+      const lb = BigInt(before);
+      const grossMg = share(leftAfter(scaled(b.remaining_gross, 3)), qq, lb);
+      const pure = share(leftAfter(scaled(b.remaining_pure, 4)), qq, lb);
+      const paise = share(leftAfter(scaled(b.remaining_amount, 2)), qq, lb);
+      return { gross: Number(grossMg) / 1000, pure, value: Number(paise) / 100 };
+    }
+    const gross = num(toGrams(r.gross, r.unit));
     const pure = gross > 0 && num(r.touch) > 0 ? pureFromGross(String(gross), r.touch) : 0n;
     return { gross, pure, value: valueOf(pure, r.rate) };
   });
@@ -98,9 +139,17 @@ export default function ChildBillPage() {
     return null;
   });
   const returnedErrors = returned.map((r, i) => {
+    if (r.type === 'product') {
+      const b = billedOf(r.product_id);
+      if (!b) return t('childBill.returnPickProduct');
+      const left = b.remaining_qty - earlierPieces(i, r.product_id);
+      const q = num(r.quantity);
+      if (!(q >= 1) || !Number.isInteger(q)) return t('items.invalidQuantity');
+      if (q > left) return t('childBill.returnTooMany', { count: Math.max(left, 0) });
+      return null;
+    }
     if (!(num(r.rate) > 0)) return t('exchange.rateRequired');
     if (r.type === 'cash') return num(r.amount) > 0 ? null : t('payment.amountRequired');
-    if (r.type === 'product' && !productOf(r.product_id)) return t('items.selectCategory');
     if (!(num(r.touch) > 0 && num(r.touch) <= 100)) return t('exchange.touchInvalid');
     return returnedCalc[i].pure > 0n ? null : t('items.invalidWeight');
   });
@@ -116,7 +165,7 @@ export default function ChildBillPage() {
         ? { key: seq++, type, amount: '', rate: dayRateKg, method: 'cash' }
         : type === 'silver'
           ? { key: seq++, type, gross: '', unit: 'g', touch: '', rate: dayRateKg }
-          : { key: seq++, type, product_id: '', quantity: '1', touch: '', rate: dayRateKg },
+          : { key: seq++, type, product_id: '', quantity: '1' },
     ]);
 
   async function save() {
@@ -143,7 +192,7 @@ export default function ChildBillPage() {
             ? { type: 'cash', amount: x.amount, rate: perGramFromKg(x.rate), method: x.method }
             : x.type === 'silver'
               ? { type: 'silver', gross_weight: toGrams(x.gross, x.unit), touch: x.touch, rate: perGramFromKg(x.rate) }
-              : { type: 'product', product_id: Number(x.product_id), quantity: Number(x.quantity), touch: x.touch, rate: perGramFromKg(x.rate) },
+              : { type: 'product', product_id: Number(x.product_id), quantity: Number(x.quantity) },
         ),
       });
       notify(t('childBill.saved', { number: r.data.invoiceNumber }));
@@ -168,7 +217,77 @@ export default function ChildBillPage() {
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
         <div className="space-y-5">
           <Card>
-            <Input label={t('common.date')} type="datetime-local" value={date} onChange={(e) => setDate(e.target.value)} wrapClassName="max-w-xs" />
+            <Input
+              label={t('common.date')}
+              type="datetime-local"
+              min={`${minBillDate()}T00:00`}
+              max={toDateTimeInput()}
+              hint={t('invoice.dateRange')}
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              wrapClassName="max-w-xs"
+            />
+          </Card>
+
+          {/* What this customer bought on this bill (and its child bills): only these can come back. */}
+          <Card>
+            <CardHeader title={t('childBill.purchased')} subtitle={t('childBill.purchasedHint')} icon={ShoppingBag} />
+            {returnable.length === 0 ? (
+              <p className="py-4 text-center text-sm text-muted">{t('childBill.purchasedNone')}</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="tabular w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-line text-left text-xs uppercase tracking-wide text-muted">
+                      <th className="py-2 pr-3 font-semibold">{t('stock.product')}</th>
+                      <th className="py-2 pr-3 text-right font-semibold">{t('childBill.colBought')}</th>
+                      <th className="py-2 pr-3 text-right font-semibold">{t('childBill.colReturned')}</th>
+                      <th className="py-2 pr-3 text-right font-semibold">{t('childBill.colLeft')}</th>
+                      <th className="py-2 pr-3 text-right font-semibold">{t('childBill.colPerPiece')}</th>
+                      <th className="py-2 pr-3 text-right font-semibold">{t('silver.touch')}</th>
+                      <th className="py-2" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {returnable.map((b) => {
+                      const inForm = returned.reduce((a, x) => a + (x.type === 'product' && x.product_id === String(b.product_id) ? Math.max(Math.floor(num(x.quantity)), 0) : 0), 0);
+                      const free = b.remaining_qty - inForm;
+                      return (
+                        <tr key={b.product_id} className="border-b border-line last:border-0">
+                          <td className="py-2 pr-3">
+                            <span className="font-medium text-ink">{localName(lang, b.product_name)}</span>
+                            <span className="block text-xs text-muted">{b.category}</span>
+                          </td>
+                          <td className="py-2 pr-3 text-right text-ink">{b.billed_qty}</td>
+                          <td className="py-2 pr-3 text-right text-muted">{b.returned_qty}</td>
+                          <td className="py-2 pr-3 text-right font-semibold text-ink">{b.remaining_qty}</td>
+                          <td className="py-2 pr-3 text-right text-muted">{num(b.weight_per_piece).toFixed(3)} g</td>
+                          <td className="py-2 pr-3 text-right text-muted">{num(b.touch)}%</td>
+                          <td className="py-2 text-right">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              icon={Undo2}
+                              disabled={free <= 0}
+                              onClick={() =>
+                                setReturned((l) => {
+                                  // Fill an empty product line first, else add one; start with every piece still free.
+                                  const empty = l.find((x) => x.type === 'product' && !x.product_id);
+                                  if (empty) return l.map((x) => (x.key === empty.key ? { ...x, product_id: String(b.product_id), quantity: String(free) } : x));
+                                  return [...l, { key: seq++, type: 'product', product_id: String(b.product_id), quantity: String(free) }];
+                                })
+                              }
+                            >
+                              {t('childBill.returnThis')}
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </Card>
 
           {/* Section A */}
@@ -260,26 +379,64 @@ export default function ChildBillPage() {
                     </div>
                   )}
                   {r.type === 'product' && (
-                    <div className="grid gap-2 sm:grid-cols-[minmax(0,2fr)_80px_90px_1fr_auto]">
-                      <Select
-                        label={t('stock.product')}
-                        value={r.product_id}
-                        placeholder={t('stock.selectProduct')}
-                        onChange={(e) => setR(r.key, { product_id: e.target.value })}
-                        options={products.filter((pp) => !byWeight(pp)).map((pp) => ({ value: pp.id, label: `${pp.productName} · ${num(pp.weight).toFixed(3)} g` }))}
-                      />
-                      <Input label={t('items.quantity')} type="number" min="1" value={r.quantity} onChange={(e) => setR(r.key, { quantity: e.target.value })} />
-                      <Input label={t('silver.touch')} type="number" min="0" max="100" step="0.01" value={r.touch} onChange={(e) => setR(r.key, { touch: e.target.value })} suffix="%" />
-                      <Input label={t('silver.ratePerKg')} type="number" min="0" step="0.01" value={r.rate} onChange={(e) => setR(r.key, { rate: e.target.value })} />
-                      {removeBtn(() => setReturned((x) => x.filter((y) => y.key !== r.key)))}
-                    </div>
+                    <>
+                      <div className="grid gap-2 sm:grid-cols-[minmax(0,3fr)_110px_auto]">
+                        <Select
+                          label={t('childBill.returnProduct')}
+                          value={r.product_id}
+                          placeholder={returnable.some((b) => b.remaining_qty > 0) ? t('stock.selectProduct') : t('childBill.returnNone')}
+                          onChange={(e) => {
+                            const b = billedOf(e.target.value);
+                            const left = b ? b.remaining_qty - earlierPieces(i, e.target.value) : 0;
+                            setR(r.key, { product_id: e.target.value, quantity: String(Math.max(Math.min(num(r.quantity) || 1, left), 1)) });
+                          }}
+                          options={returnable
+                            .filter((b) => b.remaining_qty > 0 || String(b.product_id) === r.product_id)
+                            .map((b) => ({
+                              value: b.product_id,
+                              label: t('childBill.returnOption', {
+                                name: localName(lang, b.product_name),
+                                billed: b.billed_qty,
+                                returned: b.returned_qty,
+                                left: b.remaining_qty,
+                              }),
+                            }))}
+                        />
+                        <Input
+                          label={t('childBill.returnPieces')}
+                          type="number"
+                          min="1"
+                          step="1"
+                          max={billedOf(r.product_id)?.remaining_qty}
+                          value={r.quantity}
+                          onChange={(e) => setR(r.key, { quantity: e.target.value })}
+                        />
+                        {removeBtn(() => setReturned((x) => x.filter((y) => y.key !== r.key)))}
+                      </div>
+                      {billedOf(r.product_id) && (
+                        <p className="mt-2 text-xs text-muted">
+                          {t('childBill.asBilled', {
+                            weight: num(billedOf(r.product_id)!.weight_per_piece).toFixed(3),
+                            touch: num(billedOf(r.product_id)!.touch),
+                            rate: formatMoney(num(billedOf(r.product_id)!.rate) * 1000),
+                          })}
+                        </p>
+                      )}
+                    </>
                   )}
+                  {r.type === 'product' ? (
+                    <p className="tabular mt-1 text-xs text-muted">
+                      {num(r.quantity) || 0} × {formatGrams(num(billedOf(r.product_id)?.weight_per_piece))} = {formatGrams(returnedCalc[i].gross)} →{' '}
+                      <span className="font-medium text-ink">{formatGrams(pureToGrams(returnedCalc[i].pure))}</span> {t('silver.pure')} · {t('childBill.value')}{' '}
+                      <span className="font-medium text-ink">{formatMoney(returnedCalc[i].value)}</span> · {t('childBill.backToStock')}
+                    </p>
+                  ) : (
                   <p className="tabular mt-2 text-xs text-muted">
                     {r.type === 'cash'
                       ? `${formatMoney(num(r.amount))} ÷ ${formatMoney(num(r.rate))}/kg = `
                       : `${formatGrams(returnedCalc[i].gross)} × ${num(r.touch)}% = `}
                     <span className="font-medium text-ink">{formatGrams(pureToGrams(returnedCalc[i].pure))}</span> {t('silver.pure')}
-                    {r.type !== 'cash' && (
+                    {r.type === 'silver' && (
                       <>
                         {' '}
                         · {formatKg(pureToGrams(returnedCalc[i].pure))} × {formatMoney(num(r.rate))}/kg = {t('childBill.value')}{' '}
@@ -287,8 +444,8 @@ export default function ChildBillPage() {
                       </>
                     )}
                     {r.type === 'silver' && ` · ${t('childBill.toRawSilver')}`}
-                    {r.type === 'product' && ` · ${t('childBill.backToStock')}`}
                   </p>
+                  )}
                   {returnedErrors[i] && <p className="mt-1 text-xs text-rose-600">{returnedErrors[i]}</p>}
                 </div>
               ))}

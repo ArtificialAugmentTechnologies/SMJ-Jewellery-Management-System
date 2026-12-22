@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   Check,
   Download,
   History,
+  Minus,
   Pencil,
   Plus,
   Printer,
@@ -18,21 +19,22 @@ import { useI18n } from '../../i18n';
 import { useAuth, useRate, useToast } from '../../context/AppProviders';
 import { api, ApiError } from '../../lib/api';
 import { calcExchange, calcLine, discountPaise, mgToNumber, paiseToNumber, paiseToString, toPaise, type DiscountMode } from '../../lib/money';
-import { formatMoney, formatPercent, formatWeight, num } from '../../lib/format';
+import { dateInputToIso, formatMoney, formatPercent, formatWeight, num } from '../../lib/format';
 import { useAsync } from '../../lib/hooks';
 import { formatGrams, formatGramsExact, formatKg, pureFromCash, pureFromGross, pureToGrams } from '../../lib/silver';
 import { downloadInvoicePdf } from '../../lib/exporters';
 import {
   CATEGORIES,
   METALS,
+  OTHERS,
   PAYMENT_METHODS,
   type Category,
+  type ExternalPurchase,
   type GoldRate,
   type Invoice,
   type Metal,
   type PaymentMethod,
   GST_RATE,
-  GSTIN_RE,
   gstTypeOf,
   byWeight,
   type GstType,
@@ -40,8 +42,11 @@ import {
   type SilverSummary,
 } from '../../lib/types';
 import { Alert, Button, Card, CardHeader, Input, Select, Textarea, UnitToggle, cx } from '../ui';
+import { GstBox, checkGstin, gstinStateHint, rememberSellerGstin, rememberedSellerGstin } from './GstBox';
 import InvoiceView from './InvoiceView';
-import { STORE } from '../../lib/store';
+import PrintBillButton from './PrintBillButton';
+import { ScanInput } from '../ScanInput';
+import { clampBillDate, minBillDate, toYmd } from '../../lib/billDate';
 
 /* ------------------------------------------------------------- Stepper --- */
 
@@ -102,7 +107,21 @@ interface DraftItem {
   available?: number;
   /** Grams in stock, for a product sold by weight. */
   availableGrams?: number;
+  /** Stock piece with its own weight: the weight comes from the product and cannot be typed over. */
+  weightLocked?: boolean;
+  /**
+   * Retail "Others" line typed by hand: the shop it was bought from and when ('' = not bought yet).
+   * Internal only, never on the bill. Undefined on a saved line until its record is loaded.
+   */
+  supplier_name?: string;
+  purchase_date?: string;
+  external_purchase_id?: number | null;
+  /** Piece labels scanned for this line: those exact pieces go out of stock when the bill is saved. */
+  piece_barcodes?: string[];
 }
+
+/** An "Others" line that is not from stock: bought from another shop for this customer. */
+const isOutside = (it: { category: Category | ''; product_id: number | null }) => it.category === OTHERS && !it.product_id;
 
 /** Line amounts in paise. A percentage discount applies to the item subtotal (gold + making). */
 function computeLine(
@@ -187,6 +206,10 @@ interface DraftExchange {
   touch: string;
   /** Rate per gram typed for the old item (not today's rate automatically). */
   rate: string;
+  /** Category Others: pieces received (the weight is for all of them together). */
+  quantity: string;
+  /** Category Others: purity as marked or stated (925, 22K); for the record, the value uses the touch. */
+  purity: string;
   /** Saved (calculation done): shown as a summary line and counted in the bill. */
   saved: boolean;
   /** Save was pressed with missing values: show every field error. */
@@ -214,6 +237,8 @@ const emptyItem = (category: Category | '' = ''): Omit<DraftItem, 'key' | 'categ
   discount: '',
   discount_mode: 'amount',
   touch: '100',
+  supplier_name: '',
+  purchase_date: toYmd(new Date()),
 });
 
 let keySeq = 1;
@@ -233,11 +258,8 @@ const itemsFromInvoice = (inv: Invoice): DraftItem[] =>
     discount: Number(it.discount) ? String(Number(it.discount)) : '',
     discount_mode: 'amount',
     touch: it.touch ? String(Number(it.touch)) : '100',
+    external_purchase_id: it.externalPurchaseId,
   }));
-
-/** Local calendar date as YYYY-MM-DD (what a date input uses). */
-const toYmd = (d: Date) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
 /** The chosen bill date, keeping the time of day of the original bill (or now for a new one). */
 function billDateIso(ymd: string, original?: string) {
@@ -245,16 +267,6 @@ function billDateIso(ymd: string, original?: string) {
   const [y, m, day] = ymd.split("-").map(Number);
   if (y && m && day) d.setFullYear(y, m - 1, day);
   return d.toISOString();
-}
-
-const SELLER_GSTIN_KEY = 'smj.sellerGstin';
-/** The shop GSTIN typed last time (so it is entered once), else the one configured for the store. */
-function rememberedSellerGstin() {
-  try {
-    return localStorage.getItem(SELLER_GSTIN_KEY) || STORE.gstin;
-  } catch {
-    return STORE.gstin;
-  }
 }
 
 /** Payments actually taken (money moved to the silver account is worked out again on save). */
@@ -322,6 +334,8 @@ export default function BillingFlow({
   const [items, setItems] = useState<DraftItem[]>(() => (editInvoice ? itemsFromInvoice(editInvoice) : []));
   const [form, setForm] = useState(emptyItem());
   const [editingKey, setEditingKey] = useState<number | null>(null);
+  /** The "which product?" list under the Edit button, for bills with more than one product. */
+  const [editMenu, setEditMenu] = useState(false);
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [stock, setStock] = useState<Product[]>([]);
   // The overall invoice discount is no longer entered on new bills; an older bill being edited keeps its own.
@@ -362,8 +376,10 @@ export default function BillingFlow({
       category: e.category ?? '',
       metal: e.metal ?? 'silver',
       product_id: e.product_id ?? null,
+      quantity: String(e.quantity ?? 1),
+      purity: e.purity ?? '',
       // Without a picked product the name was just the category; it is rebuilt from the category.
-      item_name: e.product_id ? e.item_name : '',
+      item_name: e.product_id || e.category === OTHERS ? e.item_name : '',
       description: e.description ?? '',
       weight: String(Number(e.weight)),
       less_weight: Number(e.less_weight) ? String(Number(e.less_weight)) : '',
@@ -391,6 +407,8 @@ export default function BillingFlow({
         less_weight: '',
         touch: '',
         rate: kind === 'silver' && rate && Number(rate.silverRatePerGram) > 0 ? String(Number(rate.silverRatePerGram)) : '',
+        quantity: '1',
+        purity: '',
         saved: false,
         tried: false,
       },
@@ -399,7 +417,7 @@ export default function BillingFlow({
   // Shop products per category for the old item's "Pick from stock" list (loaded once per category).
   const [exchangeStock, setExchangeStock] = useState<Partial<Record<Category, Product[]>>>({});
   useEffect(() => {
-    const needed = [...new Set(exchanges.map((e) => e.category))].filter((c): c is Category => !!c && !(c in exchangeStock));
+    const needed = [...new Set(exchanges.map((e) => e.category))].filter((c): c is Category => !!c && c !== OTHERS && !(c in exchangeStock));
     for (const c of needed) {
       setExchangeStock((s) => ({ ...s, [c]: [] }));
       api
@@ -418,6 +436,28 @@ export default function BillingFlow({
   const [saved, setSaved] = useState<Invoice | null>(null);
 
   const rateFor = (metal: Metal) => (rate ? (metal === 'silver' ? rate.silverRatePerGram : rate.goldRatePerGram) : '0');
+
+  // Editing a saved bill: the supplier and purchase date of its "Others" lines are not part of the bill,
+  // so they are loaded from the tracking records. (If that fails, saving keeps what is recorded.)
+  useEffect(() => {
+    if (!editing || !editing.items.some((i) => i.externalPurchaseId)) return;
+    let live = true;
+    api
+      .get<{ data: ExternalPurchase[] }>('/external-purchases', { invoice_id: editing.id, limit: 500 })
+      .then(({ data }) => {
+        if (!live) return;
+        const fill = <T extends { external_purchase_id?: number | null; supplier_name?: string }>(it: T): T => {
+          const rec = it.supplier_name === undefined ? data.find((d) => d.id === it.external_purchase_id) : undefined;
+          return rec ? { ...it, supplier_name: rec.supplier_name, purchase_date: rec.purchase_date ? toYmd(new Date(rec.purchase_date)) : '' } : it;
+        };
+        setItems((list) => list.map(fill));
+        setForm(fill);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [editing]);
 
   // Stock items for the chosen category.
   useEffect(() => {
@@ -445,6 +485,10 @@ export default function BillingFlow({
   exchanges.forEach((e, i) => {
     const errs: Record<string, string> = {};
     if (e.kind === 'item' && !e.category) errs.category = t('items.selectCategory');
+    if (e.kind === 'item' && e.category === OTHERS) {
+      if (!e.item_name.trim()) errs.item_name = t('others.nameRequired');
+      if (!(Number(e.quantity) >= 1) || !Number.isInteger(Number(e.quantity))) errs.quantity = t('items.invalidQuantity');
+    }
     if (!(Number(e.weight) > 0)) errs.weight = t('items.invalidWeight');
     else if (exchangeCalcs[i].netWeightMg <= 0n) errs.less_weight = t('exchange.lessTooHigh');
     if (!(Number(e.touch) > 0 && Number(e.touch) <= 100)) errs.touch = t('exchange.touchInvalid');
@@ -459,20 +503,12 @@ export default function BillingFlow({
     : totals.grandTotal < 0n
       ? t('exchange.exceedsBill')
       : null;
-  const sellerGstinValue = sellerGstinOn ? sellerGstin.trim().toUpperCase() : '';
-  const customerGstinValue = customerGstinOn ? customerGstin.trim().toUpperCase() : '';
-  const sellerGstinError = sellerGstinOn && !GSTIN_RE.test(sellerGstinValue) ? t('totals.gstinInvalid') : null;
-  const customerGstinError = customerGstinOn && !GSTIN_RE.test(customerGstinValue) ? t('totals.gstinInvalid') : null;
+  const { value: sellerGstinValue, invalid: sellerGstinInvalid } = checkGstin(sellerGstinOn, sellerGstin);
+  const { value: customerGstinValue, invalid: customerGstinInvalid } = checkGstin(customerGstinOn, customerGstin);
+  const sellerGstinError = sellerGstinInvalid ? t('totals.gstinInvalid') : null;
+  const customerGstinError = customerGstinInvalid ? t('totals.gstinInvalid') : null;
   const gstError = sellerGstinError ?? customerGstinError;
-  // A GSTIN starts with the state code; Tamil Nadu is 33. Warn (don't block) when it doesn't fit the GST chosen.
-  const stateMismatch =
-    !customerGstinError && customerGstinValue
-      ? gstType === 'cgst_sgst' && !customerGstinValue.startsWith('33')
-        ? 'totals.gstinOtherState'
-        : gstType === 'igst' && customerGstinValue.startsWith('33')
-          ? 'totals.gstinTamilNadu'
-          : null
-      : null;
+  const stateMismatch = gstinStateHint(gstType, customerGstinValue);
   const formCalc = computeLine(form, rateFor(form.metal));
 
   // Amount of each payment split. Every amount can be typed; on a full payment an empty last
@@ -523,13 +559,6 @@ export default function BillingFlow({
     if (silverBill && payMode !== 'partial') setPayMode('partial');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [silverBill]);
-  const { data: silverAccount } = useAsync(
-    () =>
-      toSilverAccount && !editing
-        ? api.get<{ data: { summary: SilverSummary } }>(`/wholesale/parties/${owner.id}/silver`).then((r) => r.data.summary)
-        : Promise.resolve(null),
-    [toSilverAccount, owner.id, editing],
-  );
   const payError =Object.values(splitErrors)[0]
     ?? (splitSum > totals.grandTotal
       ? t('payment.exceeds')
@@ -561,21 +590,48 @@ export default function BillingFlow({
     });
   };
 
+  /**
+   * The weight always comes from the product: it is typed only for products sold by grams (or a
+   * stock piece saved without a weight), and for wholesale manual lines. Retail bills have no
+   * manual lines, so there the weight stays locked until a product is picked.
+   */
+  const retailBill = type === 'retail';
+  // Retail "Others" without a stock product: name, weight and supplier are typed in.
+  const outside = retailBill && isOutside(form);
+  const weightLocked = outside
+    ? false
+    : form.product_id
+    ? !!form.weightLocked || (form.available === undefined && form.availableGrams === undefined)
+    : retailBill;
+
   function pickStock(productId: string) {
+    setFormErrors({});
     if (!productId) {
-      setForm((f) => ({ ...f, product_id: null, product_name: '', description: '', available: undefined, availableGrams: undefined }));
+      // The picked product's weight and stock figures go with it.
+      setForm((f) => ({
+        ...f,
+        product_id: null,
+        product_name: '',
+        description: '',
+        weight: f.product_id ? '' : f.weight,
+        available: undefined,
+        availableGrams: undefined,
+        weightLocked: undefined,
+      }));
       return;
     }
     const p = stock.find((s) => s.id === Number(productId));
     if (!p) return;
     // Sold by weight: type the grams the customer takes (quantity stays 1); stock goes down by those grams.
     const grams = byWeight(p);
+    const ownWeight = !grams && Number(p.weight) > 0;
     setForm((f) => ({
       ...f,
       product_id: p.id,
       product_name: p.productName,
       metal: p.metal,
-      weight: grams ? '' : Number(p.weight) > 0 ? String(Number(p.weight)) : f.weight,
+      weight: ownWeight ? String(Number(p.weight)) : grams || f.product_id ? '' : f.weight,
+      weightLocked: ownWeight,
       quantity: grams ? '1' : f.quantity,
       description: p.description || '',
       available: grams ? undefined : p.quantity,
@@ -586,7 +642,15 @@ export default function BillingFlow({
   function validateForm() {
     const e: Record<string, string> = {};
     if (!form.category) e.category = t('items.selectCategory');
-    if (!(Number(form.weight) > 0)) e.weight = t('items.invalidWeight');
+    // (A manual line of an older saved bill can still be edited.)
+    if (outside) {
+      if (!form.product_name.trim()) e.product_name = t('others.nameRequired');
+      // Undefined = a saved line whose record is not loaded: the server keeps its supplier.
+      if (!form.supplier_name?.trim() && !(form.external_purchase_id && form.supplier_name === undefined)) e.supplier_name = t('others.supplierRequired');
+      if (form.purchase_date && form.purchase_date > toYmd(new Date())) e.purchase_date = t('others.dateFuture');
+      if (!(Number(form.weight) > 0)) e.weight = t('items.invalidWeight');
+    } else if (retailBill && !form.product_id && (!editingKey || items.find((i) => i.key === editingKey)?.product_id)) e.product = t('stock.selectProduct');
+    else if (!(Number(form.weight) > 0)) e.weight = t('items.invalidWeight');
     if (toSilverAccount && form.metal === 'silver' && !(Number(form.touch) > 0 && Number(form.touch) <= 100)) e.touch = t('exchange.touchInvalid');
     if (!(Number(form.quantity) >= 1) || !Number.isInteger(Number(form.quantity))) e.quantity = t('items.invalidQuantity');
     if (pctTooHigh(form.discount, form.discount_mode)) e.discount = t('items.percentTooHigh');
@@ -614,7 +678,7 @@ export default function BillingFlow({
     const item: DraftItem = {
       ...(form as DraftItem),
       key: editingKey ?? keySeq++,
-      product_name: (form.product_id && form.product_name.trim()) || t(`categories.${form.category}`),
+      product_name: ((form.product_id || outside) && form.product_name.trim()) || t(`categories.${form.category}`),
     };
     setItems((list) => (editingKey ? list.map((i) => (i.key === editingKey ? item : i)) : [...list, item]));
     setEditingKey(null);
@@ -627,7 +691,124 @@ export default function BillingFlow({
     setEditingKey(it.key);
     setForm({ ...it });
     setFormErrors({});
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    setEditMenu(false);
+    // A line from a saved bill does not carry its stock figures: load them so the quantity can be checked.
+    if (it.product_id && it.available === undefined && it.availableGrams === undefined) {
+      api
+        .get<{ data: Product }>(`/products/${it.product_id}`)
+        .then(({ data: p }) => {
+          // Stock already taken by the bill being edited comes back when it is saved again.
+          const billed = (editing?.items ?? []).filter((x) => x.productId === p.id);
+          setForm((f) =>
+            f.product_id !== p.id
+              ? f
+              : byWeight(p)
+                ? { ...f, availableGrams: Number(p.stockWeight) + billed.reduce((a, x) => a + Number(x.weight) * Number(x.quantity), 0) }
+                : { ...f, weightLocked: Number(p.weight) > 0, available: Number(p.quantity) + billed.reduce((a, x) => a + Number(x.quantity), 0) },
+          );
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  // The bill as it stands now, for scans that arrive one right after another.
+  const itemsRef = useRef(items);
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+  /**
+   * A label was scanned: one piece of that product goes on the bill (again = one more). Stock itself goes
+   * down when the bill is saved, like for any other line. Products without a fixed piece weight are only
+   * picked in the form, where the grams are typed.
+   */
+  async function scanItem(code: string) {
+    try {
+      const { data } = await api.get<{ data: Product[] }>('/products', { barcode: code });
+      const p = data[0];
+      if (!p) throw new ApiError(404, 'unknown_barcode', `No product has the barcode ${code}`);
+      // Stock already taken by the bill being edited comes back when it is saved again.
+      const billed = (editing?.items ?? []).filter((x) => x.productId === p.id);
+      if (byWeight(p) || !(Number(p.weight) > 0)) {
+        const grams = byWeight(p);
+        const available = grams
+          ? Number(p.stockWeight) + billed.reduce((a, x) => a + Number(x.weight) * Number(x.quantity), 0)
+          : p.quantity + billed.reduce((a, x) => a + Number(x.quantity), 0);
+        if (!(available > 0)) throw new ApiError(409, 'out_of_stock', 'Out of stock');
+        setForm({
+          ...emptyItem(p.category),
+          product_id: p.id,
+          product_name: p.productName,
+          metal: p.metal,
+          description: p.description || '',
+          weightLocked: false,
+          ...(grams ? { availableGrams: available } : { available }),
+        });
+        setFormErrors({});
+        notify(t('scan.typeWeight', { name: p.productName }), 'info');
+        return;
+      }
+      const available = p.quantity + billed.reduce((a, x) => a + Number(x.quantity), 0);
+      const list = itemsRef.current;
+      const onBill = list.filter((i) => i.product_id === p.id);
+      // A piece's own label: that exact piece, and only once.
+      const piece = p.scannedPiece?.barcode;
+      if (piece) {
+        if (onBill.some((i) => i.piece_barcodes?.includes(piece))) {
+          notify(t('pieces.alreadyOnBill', { code: piece }), 'error');
+          return;
+        }
+        if (p.scannedPiece?.status !== 'in_stock') throw new ApiError(409, 'piece_not_in_stock', `Piece ${piece} is not in stock`);
+      }
+      const withPiece = (codes?: string[]) => (piece ? [...(codes ?? []), piece] : codes);
+      if (onBill.reduce((a, i) => a + Number(i.quantity), 0) + 1 > available) {
+        notify(`${p.productName}: ${t('items.notEnoughStock', { count: available })}`, 'error');
+        return;
+      }
+      const line = onBill[0];
+      const next: DraftItem[] = line
+        ? list.map((i) =>
+            i.key === line.key ? { ...i, quantity: String(Number(i.quantity) + 1), available, piece_barcodes: withPiece(i.piece_barcodes) } : i,
+          )
+        : [
+            ...list,
+            {
+              ...emptyItem(),
+              key: keySeq++,
+              category: p.category,
+              product_id: p.id,
+              product_name: p.productName,
+              metal: p.metal,
+              description: p.description || '',
+              weight: String(Number(p.weight)),
+              weightLocked: true,
+              available,
+              piece_barcodes: withPiece(),
+            },
+          ];
+      itemsRef.current = next;
+      setItems(next);
+      notify(t('scan.addedToBill', { name: p.productName, count: line ? Number(line.quantity) + 1 : 1 }), 'info');
+    } catch (err) {
+      notify(te(err), 'error');
+    }
+  }
+
+  /** − / + on a line in the list: changes its quantity without opening the editor. */
+  function changeQty(key: number, delta: number) {
+    setItems((list) => {
+      const it = list.find((i) => i.key === key);
+      if (!it) return list;
+      const next = Number(it.quantity) + delta;
+      if (!Number.isInteger(next) || next < 1) return list;
+      if (it.product_id && it.available !== undefined) {
+        const other = list.filter((i) => i.product_id === it.product_id && i.key !== key).reduce((a, i) => a + Number(i.quantity), 0);
+        if (next + other > it.available) {
+          notify(t('items.notEnoughStock', { count: it.available - other }), 'error');
+          return list;
+        }
+      }
+      return list.map((i) => (i.key === key ? { ...i, quantity: String(next) } : i));
+    });
   }
 
   function removeItem(key: number) {
@@ -637,6 +818,14 @@ export default function BillingFlow({
       setForm(emptyItem());
     }
   }
+
+  const { data: silverAccount } = useAsync(
+    () =>
+      toSilverAccount && !editing
+        ? api.get<{ data: { summary: SilverSummary } }>(`/wholesale/parties/${owner.id}/silver`).then((r) => r.data.summary)
+        : Promise.resolve(null),
+    [toSilverAccount, owner.id, editing],
+  );
 
   /* ---- draft + save ---- */
   const draftInvoice: Invoice = useMemo(
@@ -682,6 +871,51 @@ export default function BillingFlow({
             pure_outstanding: String(pureToGrams(billOutstandingUnits)),
           }
         : null,
+      // Silver bill preview: what comes in with it, and the party's balance before / after it.
+      silverReturns: silverBill
+        ? [
+            ...exchanges
+              .filter((e) => e.saved && e.kind === 'silver')
+              .map((e, i) => ({
+                id: -1 - i,
+                receipt_number: null,
+                entry_type: 'return' as const,
+                entry_date: new Date().toISOString(),
+                gross_weight: e.weight,
+                touch: e.touch,
+                pure_weight: String(pureToGrams(pureFromGross(e.weight, e.touch))),
+                amount: String(paiseToNumber(calcExchange(e).amount)),
+                silver_rate: e.rate,
+                pieces: null,
+                notes: null,
+              })),
+            ...splitPaise
+              .map((amt, i) => ({ amt, i }))
+              .filter(({ amt }) => amt > 0n)
+              .map(({ amt, i }) => ({
+                id: -100 - i,
+                receipt_number: null,
+                entry_type: 'cash' as const,
+                entry_date: new Date().toISOString(),
+                gross_weight: null,
+                touch: null,
+                pure_weight: String(pureToGrams(pureFromCash(paiseToString(amt), silverRate))),
+                amount: String(paiseToNumber(amt)),
+                silver_rate: silverRate,
+                pieces: null,
+                notes: null,
+              })),
+          ]
+        : undefined,
+      partyBalance:
+        silverBill && silverAccount
+          ? {
+              old_pure: silverAccount.pure_outstanding,
+              old_amount: silverAccount.amount_outstanding ?? '0',
+              closing_pure: String(num(silverAccount.pure_outstanding) + pureToGrams(billOutstandingUnits)),
+              closing_amount: String(num(silverAccount.amount_outstanding ?? 0) + paiseToNumber(totals.grandTotal - paidPaise)),
+            }
+          : null,
       grandTotal: String(paiseToNumber(totals.grandTotal)),
       amountPaid: String(paiseToNumber(paidPaise + balanceToSilver)),
       paymentStatus: paidPaise + balanceToSilver >= totals.grandTotal ? 'paid' : paidPaise > 0n ? 'partial' : 'unpaid',
@@ -740,7 +974,7 @@ export default function BillingFlow({
         ),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [items, totals, rate, notes, billDate, paidPaise, balanceToSilver, silverBill, linePure, billPureUnits, billOutstandingUnits, splits, splitPaise, gstType, sellerGstinValue, customerGstinValue, exchanges, exchangeCalcs, owner, type, editing],
+    [items, totals, rate, notes, billDate, paidPaise, silverAccount, silverRate, balanceToSilver, silverBill, linePure, billPureUnits, billOutstandingUnits, splits, splitPaise, gstType, sellerGstinValue, customerGstinValue, exchanges, exchangeCalcs, owner, type, editing],
   );
 
   async function save() {
@@ -760,6 +994,15 @@ export default function BillingFlow({
           making_charges: it.making_charges || '0',
           discount: paiseToString(lineCalcs[i].discount),
           ...(silverBill ? { touch: it.touch || '100' } : {}),
+          // A quantity lowered after scanning keeps only that many of the scanned pieces.
+          ...(it.product_id && it.piece_barcodes?.length ? { piece_barcodes: it.piece_barcodes.slice(0, Number(it.quantity)) } : {}),
+          ...(isOutside(it)
+            ? {
+                external_purchase_id: it.external_purchase_id ?? null,
+                supplier_name: it.supplier_name?.trim() || undefined,
+                purchase_date: it.purchase_date === undefined ? undefined : (dateInputToIso(it.purchase_date) ?? null),
+              }
+            : {}),
         })),
         overall_discount: paiseToString(totals.overall),
         gst_rate: gstType !== 'none' ? GST_RATE : '0',
@@ -780,6 +1023,7 @@ export default function BillingFlow({
           less_weight: e.less_weight || '0',
           touch: e.touch,
           rate: e.rate,
+          ...(e.category === OTHERS ? { quantity: Number(e.quantity), purity: e.purity.trim() || null } : {}),
         })).filter((_, i) => exchanges[i].saved),
       };
       const paymentList = splits
@@ -799,13 +1043,12 @@ export default function BillingFlow({
             payments: paymentList,
           });
       setSaved(r.data);
-      if (sellerGstinValue) {
-        try {
-          localStorage.setItem(SELLER_GSTIN_KEY, sellerGstinValue);
-        } catch {
-          // Storage blocked: the GSTIN is simply typed again next time.
-        }
-      }
+      // Keep the ids the server gave "Others" lines and items, so "Edit bill" updates them instead of adding them again.
+      setItems((list) => list.map((it, i) => (isOutside(it) ? { ...it, external_purchase_id: r.data.items[i]?.externalPurchaseId } : it)));
+      setExchanges((list) =>
+        list.filter((e) => e.saved).map((e, i) => (e.category === OTHERS ? { ...e, product_id: r.data.exchangeItems?.[i]?.product_id ?? null } : e)),
+      );
+      rememberSellerGstin(sellerGstinValue);
       notify(t(editing ? 'retail.invoiceUpdated' : 'retail.invoiceSaved', { number: r.data.invoiceNumber }));
     } catch (err) {
       if (err instanceof ApiError && err.code === 'rate_changed') {
@@ -824,7 +1067,6 @@ export default function BillingFlow({
     <div className="no-print order-2 min-w-0 xl:sticky xl:top-20 xl:max-h-[calc(100vh-6rem)] xl:overflow-y-auto">
       <p className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted">
         <span className="relative flex h-2 w-2">
-          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
           <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500" />
         </span>
         {t('retail.livePreview')}
@@ -860,9 +1102,7 @@ export default function BillingFlow({
       <div>
         <Stepper steps={steps} current={4} />
         <div className="no-print mb-4 flex flex-wrap items-center gap-2">
-          <Button icon={Printer} onClick={() => window.print()}>
-            {t('common.print')}
-          </Button>
+          <PrintBillButton />
           <Button variant="secondary" icon={Download} onClick={() => downloadInvoicePdf(saved)}>
             {t('common.downloadPdf')}
           </Button>
@@ -916,7 +1156,47 @@ export default function BillingFlow({
           {livePreview}
           <div className="order-1 space-y-5">
           <Card>
-            <CardHeader title={editingKey ? t('items.updateProduct') : t('items.addProduct')} subtitle={t('items.formula')} />
+            <CardHeader
+              title={editingKey ? t('items.updateProduct') : t('items.addProduct')}
+              actions={
+                items.length > 0 &&
+                !editingKey && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    icon={Pencil}
+                    aria-expanded={items.length > 1 ? editMenu : undefined}
+                    onClick={() => (items.length === 1 ? editItem(items[0]) : setEditMenu((o) => !o))}
+                  >
+                    {t('common.edit')}
+                  </Button>
+                )
+              }
+            />
+            {/* Scan labels straight onto the bill (not while a line is open for editing). */}
+            {type === 'retail' && !editingKey && (
+              <div className="mb-4">
+                <ScanInput anywhere label={t('scan.billLabel')} hint={t('scan.billHint')} onScan={scanItem} onRepeat={() => notify(t('scan.repeated'), 'info')} />
+              </div>
+            )}
+            {/* More than one product on the bill: choose which one to edit. */}
+            {editMenu && !editingKey && items.length > 1 && (
+              <ul className="mb-4 divide-y divide-line rounded-xl border border-line">
+                {items.map((it, i) => (
+                  <li key={it.key}>
+                    <button type="button" onClick={() => editItem(it)} className="flex w-full items-center gap-3 px-3 py-2.5 text-left hover:bg-surface-2">
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium text-ink">{it.product_name}</span>
+                        <span className="tabular block text-xs text-muted">
+                          {Number(it.weight).toFixed(3)} g × {it.quantity}
+                        </span>
+                      </span>
+                      <span className="tabular text-sm font-semibold text-ink">{formatMoney(paiseToNumber(lineCalcs[i].total))}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
             <div className="grid gap-3 sm:grid-cols-2">
               <Select
                 label={t('items.category')}
@@ -927,17 +1207,53 @@ export default function BillingFlow({
                   setFormErrors({});
                 }}
                 placeholder={t('items.selectCategory')}
-                options={CATEGORIES.map((c) => ({ value: c, label: t(`categories.${c}`) }))}
+                options={[...CATEGORIES, ...(retailBill ? [OTHERS] : [])].map((c) => ({ value: c, label: t(`categories.${c}`) }))}
                 error={formErrors.category}
                 wrapClassName="sm:col-span-2"
               />
+              {/* Others: bought from another shop for this customer. The supplier is kept for tracking only. */}
+              {outside && (
+                <>
+                  <Input
+                    label={t('items.productName')}
+                    required
+                    value={form.product_name}
+                    onChange={(e) => setField('product_name', e.target.value)}
+                    error={formErrors.product_name}
+                    maxLength={150}
+                    wrapClassName="sm:col-span-2"
+                  />
+                  <Input
+                    label={t('external.supplier')}
+                    required
+                    value={form.supplier_name ?? ''}
+                    onChange={(e) => setField('supplier_name', e.target.value)}
+                    error={formErrors.supplier_name}
+                    hint={t('external.private')}
+                    maxLength={150}
+                  />
+                  <Input
+                    label={t('external.purchaseDate')}
+                    type="date"
+                    max={toYmd(new Date())}
+                    value={form.purchase_date ?? ''}
+                    onChange={(e) => setField('purchase_date', e.target.value)}
+                    error={formErrors.purchase_date}
+                    hint={t('others.dateHint')}
+                  />
+                </>
+              )}
+              {/* For Others, stock is only what came in through old item exchanges; hidden when there is none. */}
+              {(form.category !== OTHERS || !!form.product_id || stock.length > 0) && (
               <Select
                 label={t('items.fromStock')}
-                hint={t('items.fromStockHint')}
+                hint={form.category === OTHERS ? t('others.fromStockHint') : retailBill ? undefined : t('items.fromStockHint')}
+                required={retailBill && form.category !== OTHERS}
+                error={formErrors.product}
                 value={form.product_id ?? ''}
                 onChange={(e) => pickStock(e.target.value)}
                 disabled={!form.category}
-                placeholder={t('items.manualEntry')}
+                placeholder={t(retailBill && form.category !== OTHERS ? 'stock.selectProduct' : 'items.manualEntry')}
                 options={[
                   ...stock.map((p) => ({
                     value: p.id,
@@ -952,6 +1268,7 @@ export default function BillingFlow({
                 ]}
                 wrapClassName="sm:col-span-2"
               />
+              )}
               <Select
                 label={t('items.metal')}
                 value={form.metal}
@@ -968,6 +1285,8 @@ export default function BillingFlow({
                 min="0"
                 step="0.001"
                 value={form.weight}
+                readOnly={weightLocked}
+                disabled={weightLocked}
                 onChange={(e) => setField('weight', e.target.value)}
                 error={formErrors.weight}
                 hint={form.availableGrams !== undefined ? t('items.gramsAvailable', { grams: form.availableGrams.toFixed(3) }) : undefined}
@@ -1084,11 +1403,32 @@ export default function BillingFlow({
                         {silverBill && ` · ${Number(it.touch || 100)}% = ${formatGrams(linePure[i])} ${t('silver.pure')}`}
                       </p>
                     </div>
+                    {/* Quantity stepper (not for lines sold by weight, which are always 1). */}
+                    {it.availableGrams === undefined && (
+                      <div className="flex items-center rounded-lg border border-line" role="group" aria-label={t('items.quantity')}>
+                        <button
+                          type="button"
+                          onClick={() => changeQty(it.key, -1)}
+                          disabled={Number(it.quantity) <= 1 || editingKey === it.key}
+                          className="rounded-l-lg p-1.5 text-muted hover:bg-surface-2 hover:text-ink disabled:opacity-40"
+                          aria-label="−"
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <span className="tabular min-w-7 text-center text-sm font-semibold text-ink">{it.quantity}</span>
+                        <button
+                          type="button"
+                          onClick={() => changeQty(it.key, 1)}
+                          disabled={editingKey === it.key}
+                          className="rounded-r-lg p-1.5 text-muted hover:bg-surface-2 hover:text-ink disabled:opacity-40"
+                          aria-label="+"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )}
                     <span className="tabular text-sm font-semibold text-ink">{formatMoney(paiseToNumber(lineCalcs[i].total))}</span>
                     <div className="flex gap-0.5">
-                      <button onClick={() => editItem(it)} className="rounded-md p-1.5 text-muted hover:bg-surface-2 hover:text-ink" aria-label={t('common.edit')}>
-                        <Pencil className="h-4 w-4" />
-                      </button>
                       <button onClick={() => removeItem(it.key)} className="rounded-md p-1.5 text-muted hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20" aria-label={t('common.remove')}>
                         <Trash2 className="h-4 w-4" />
                       </button>
@@ -1126,96 +1466,23 @@ export default function BillingFlow({
             <TotalsSummary totals={totals} />
             <div className="mt-4 grid gap-4">
               {overallError && <p className="text-sm text-red-600 dark:text-red-400">{overallError}</p>}
-              <div className="space-y-2 rounded-xl border border-line p-3">
-                <p className="text-sm font-medium text-ink">{t('totals.gst')}</p>
-                <div role="radiogroup" aria-label={t('totals.gst')} className="grid gap-2">
-                  {(['none', 'cgst_sgst', 'igst'] as GstType[]).map((g) => (
-                    <label
-                      key={g}
-                      className={cx(
-                        'flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 text-sm transition-colors',
-                        gstType === g ? 'border-gold-400 bg-gold-50 dark:bg-gold-900/30' : 'border-line hover:border-gold-300',
-                      )}
-                    >
-                      <input
-                        type="radio"
-                        name="gst-type"
-                        checked={gstType === g}
-                        onChange={() => setGstType(g)}
-                        className="mt-0.5 h-4 w-4 accent-gold-600"
-                      />
-                      <span className="min-w-0 flex-1">
-                        <span className="block font-medium text-ink">{t(`gstTypes.${g}`)}</span>
-                        <span className="block text-xs text-muted">{t(`gstTypes.${g}Hint`)}</span>
-                      </span>
-                      {gstType === g && g !== 'none' && (
-                        <span className="tabular text-right text-xs text-muted">
-                          {g === 'cgst_sgst' ? (
-                            <>
-                              {t('totals.cgst')} 1.5%: {formatMoney(paiseToNumber(totals.gst - totals.gst / 2n))}
-                              <br />
-                              {t('totals.sgst')} 1.5%: {formatMoney(paiseToNumber(totals.gst / 2n))}
-                            </>
-                          ) : (
-                            <>
-                              {t('totals.igst')} 3%: {formatMoney(paiseToNumber(totals.gst))}
-                            </>
-                          )}
-                        </span>
-                      )}
-                    </label>
-                  ))}
-                </div>
-
-                {/* GST numbers printed on the bill. */}
-                <div className="grid gap-2 pt-1 sm:grid-cols-2">
-                  <div className="rounded-lg border border-line px-3 py-2.5">
-                    <label className="flex cursor-pointer items-center gap-3 text-sm font-medium text-ink">
-                      <input
-                        type="checkbox"
-                        checked={sellerGstinOn}
-                        onChange={(e) => setSellerGstinOn(e.target.checked)}
-                        className="h-4 w-4 accent-gold-600"
-                      />
-                      {t('totals.sellerGstin')}
-                    </label>
-                    {sellerGstinOn && (
-                      <Input
-                        wrapClassName="mt-2"
-                        aria-label={t('totals.sellerGstin')}
-                        placeholder="33ABCDE1234F1Z5"
-                        maxLength={15}
-                        value={sellerGstin}
-                        onChange={(e) => setSellerGstin(e.target.value.toUpperCase())}
-                        error={sellerGstin ? sellerGstinError : null}
-                      />
-                    )}
-                  </div>
-                  <div className="rounded-lg border border-line px-3 py-2.5">
-                    <label className="flex cursor-pointer items-center gap-3 text-sm font-medium text-ink">
-                      <input
-                        type="checkbox"
-                        checked={customerGstinOn}
-                        onChange={(e) => setCustomerGstinOn(e.target.checked)}
-                        className="h-4 w-4 accent-gold-600"
-                      />
-                      {t('totals.customerGstin')}
-                    </label>
-                    {customerGstinOn && (
-                      <Input
-                        wrapClassName="mt-2"
-                        aria-label={t('totals.customerGstin')}
-                        placeholder="33ABCDE1234F1Z5"
-                        maxLength={15}
-                        value={customerGstin}
-                        onChange={(e) => setCustomerGstin(e.target.value.toUpperCase())}
-                        error={customerGstin ? customerGstinError : null}
-                        hint={stateMismatch ? t(stateMismatch) : undefined}
-                      />
-                    )}
-                  </div>
-                </div>
-              </div>
+              <GstBox
+                gstType={gstType}
+                onGstType={setGstType}
+                gst={totals.gst}
+                gstins={[
+                  { label: t('totals.sellerGstin'), on: sellerGstinOn, onToggle: setSellerGstinOn, value: sellerGstin, onChange: setSellerGstin, error: sellerGstinError },
+                  {
+                    label: t('totals.customerGstin'),
+                    on: customerGstinOn,
+                    onToggle: setCustomerGstinOn,
+                    value: customerGstin,
+                    onChange: setCustomerGstin,
+                    error: customerGstinError,
+                    hint: stateMismatch ? t(stateMismatch) : undefined,
+                  },
+                ]}
+              />
 
               {/* Bill date: today by default; change it when the customer asks for another (e.g. a future) date. */}
               <div className="rounded-xl border border-line p-3">
@@ -1223,8 +1490,10 @@ export default function BillingFlow({
                   label={t('invoice.billDate')}
                   type="date"
                   value={billDate}
-                  onChange={(e) => setBillDate(e.target.value || toYmd(new Date()))}
-                  hint={billDate !== toYmd(new Date()) ? t('invoice.billDateChanged') : t('invoice.billDateHint')}
+                  min={editing && billDate < minBillDate() ? billDate : minBillDate()}
+                  max={toYmd(new Date())}
+                  onChange={(e) => setBillDate(clampBillDate(e.target.value, editing ? toYmd(new Date(editing.invoiceDate)) : undefined))}
+                  hint={t('invoice.dateRange')}
                 />
               </div>
             </div>
@@ -1234,7 +1503,6 @@ export default function BillingFlow({
           <Card>
             <CardHeader
               title={t(type === 'wholesale' ? 'exchange.silverTitle' : 'exchange.title')}
-              subtitle={t(type === 'wholesale' ? 'exchange.silverSubtitle' : 'exchange.subtitle')}
             />
             <div className="space-y-3">
               {exchanges.map((e, i) => {
@@ -1254,7 +1522,7 @@ export default function BillingFlow({
                           {e.kind === 'silver'
                             ? // gross × touch = pure, × rate = value
                               `${formatGrams(e.weight)} × ${Number(e.touch)}% = ${formatGrams(pureToGrams(pureFromGross(e.weight, e.touch)))} × ${formatMoney(Number(e.rate))}/g`
-                            : `${t(`metals.${e.metal}`)} · ${mgToNumber(calc.netWeightMg).toFixed(3)} g × ${Number(e.touch)}% × ${formatMoney(Number(e.rate))}`}
+                            : `${t(`metals.${e.metal}`)}${e.category === OTHERS && e.purity.trim() ? ` · ${e.purity.trim()}` : ''} · ${mgToNumber(calc.netWeightMg).toFixed(3)} g × ${Number(e.touch)}% × ${formatMoney(Number(e.rate))}`}
                         </p>
                       </div>
                       <span className="tabular text-sm font-semibold text-ink">− {formatMoney(paiseToNumber(calc.amount))}</span>
@@ -1386,11 +1654,45 @@ export default function BillingFlow({
                           updateExchange(e.key, { category: ev.target.value as Category, product_id: null, item_name: '' })
                         }
                         placeholder={t('items.selectCategory')}
-                        options={CATEGORIES.map((c) => ({ value: c, label: t(`categories.${c}`) }))}
+                        options={[...CATEGORIES, OTHERS].map((c) => ({ value: c, label: t(`categories.${c}`) }))}
                         error={e.tried ? (errs.category ?? null) : null}
                         wrapClassName="sm:col-span-2"
                       />
-                      {/* Picking a product fills in its name, metal and weight (the weight can still be changed). */}
+                      {/* Others: jewellery from another shop. Its name is typed; on save it joins Products under Others. */}
+                      {e.category === OTHERS ? (
+                        <>
+                          <Input
+                            label={t('items.productName')}
+                            required
+                            value={e.item_name}
+                            onChange={(ev) => updateExchange(e.key, { item_name: ev.target.value })}
+                            error={e.tried ? (errs.item_name ?? null) : null}
+                            hint={t('others.exchangeHint')}
+                            maxLength={150}
+                            wrapClassName="sm:col-span-2"
+                          />
+                          <Input
+                            label={t('others.pieces')}
+                            required
+                            type="number"
+                            inputMode="numeric"
+                            min="1"
+                            step="1"
+                            value={e.quantity}
+                            onChange={(ev) => updateExchange(e.key, { quantity: ev.target.value })}
+                            error={errs.quantity ?? null}
+                            hint={t('others.piecesHint')}
+                          />
+                          <Input
+                            label={t('others.purity')}
+                            value={e.purity}
+                            onChange={(ev) => updateExchange(e.key, { purity: ev.target.value })}
+                            hint={t('others.purityHint')}
+                            maxLength={20}
+                          />
+                        </>
+                      ) : (
+                      /* Picking a product fills in its name, metal and weight (the weight can still be changed). */
                       <Select
                         label={t('items.fromStock')}
                         value={e.product_id ?? ''}
@@ -1422,10 +1724,11 @@ export default function BillingFlow({
                         ]}
                         wrapClassName="sm:col-span-2"
                       />
+                      )}
                       <Select
                         label={t('items.metal')}
                         value={e.metal}
-                        disabled={!!e.product_id}
+                        disabled={!!e.product_id && e.category !== OTHERS}
                         onChange={(ev) => updateExchange(e.key, { metal: ev.target.value as Metal })}
                         options={METALS.map((m) => ({ value: m, label: t(`metals.${m}`) }))}
                         wrapClassName="sm:col-span-2"

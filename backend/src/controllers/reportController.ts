@@ -62,6 +62,43 @@ const reports: Record<string, (q: Q) => SQL> = {
       ORDER BY total_amount DESC`;
   },
 
+  /* ---- Purchase mode: silver bought from suppliers (separate from retail / wholesale sales). ---- */
+  'purchase-register': (q) => sql`
+    SELECT id AS purchase_id, purchase_number, supplier_name, supplier_mobile, purchase_date, silver_rate,
+           total_weight, pure_in, pure_out, balance_pure, gst_amount, balance_amount
+    FROM purchases
+    WHERE ${and(dateRange(sql`purchase_date`, q))}
+    ORDER BY purchase_date DESC, id DESC`,
+
+  'purchase-daily': (q) => sql`
+    SELECT to_char(date_trunc('day', purchase_date AT TIME ZONE 'Asia/Kolkata'), 'YYYY-MM-DD') AS period,
+           count(*) AS purchases, sum(total_weight) AS total_weight, sum(pure_in) AS pure_in,
+           sum(pure_out) AS pure_out, sum(balance_pure) AS balance_pure, sum(balance_amount) AS balance_amount
+    FROM purchases
+    WHERE ${and(dateRange(sql`purchase_date`, q))}
+    GROUP BY 1
+    ORDER BY 1 DESC`,
+
+  'purchase-suppliers': (q) => sql`
+    SELECT min(supplier_name) AS supplier_name, max(supplier_mobile) AS supplier_mobile,
+           count(*) AS purchases, sum(total_weight) AS total_weight, sum(pure_in) AS pure_in,
+           sum(pure_out) AS pure_out, sum(balance_pure) AS balance_pure, sum(balance_amount) AS balance_amount
+    FROM purchases
+    WHERE ${and(dateRange(sql`purchase_date`, q))}
+    GROUP BY lower(supplier_name)
+    ORDER BY balance_pure DESC`,
+
+  'purchase-items': (q) => {
+    const f = dateRange(sql`p.purchase_date`, q);
+    f.push(sql`l.line_type = 'item'`);
+    return sql`
+      SELECT l.item_name, count(DISTINCT p.id) AS purchases, sum(l.weight) AS total_weight, sum(l.pure_weight) AS pure_weight
+      FROM purchase_lines l JOIN purchases p ON p.id = l.purchase_id
+      WHERE ${and(f)}
+      GROUP BY l.item_name
+      ORDER BY total_weight DESC`;
+  },
+
   'stock-inward': (q) => movementReport('inward', q),
   'stock-outward': (q) => movementReport('outward', q),
   'returned-items': (q) => movementReport('returned', q),

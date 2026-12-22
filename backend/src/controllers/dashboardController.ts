@@ -13,7 +13,7 @@ export async function summary(req: Request, res: Response) {
   const db = getDb();
   const onlyType = type ? sql`AND invoice_type = ${type}` : sql``;
   const onlyTypeI = type ? sql`AND i.invoice_type = ${type}` : sql``;
-  const [counts, recent, rate, monthly] = await Promise.all([
+  const [counts, recent, rate, monthly, weekly, yearly] = await Promise.all([
     db.execute(sql`
       SELECT
         (SELECT count(*) FROM customers)                                                   AS total_customers,
@@ -74,6 +74,53 @@ export async function summary(req: Request, res: Response) {
       GROUP BY months.m
       ORDER BY months.m DESC
     `),
+    // Sales per week (Monday start, IST) for the last 12 weeks, oldest first, including empty weeks.
+    db.execute(sql`
+      WITH weeks AS (
+        SELECT generate_series(
+                 date_trunc('week', now() AT TIME ZONE 'Asia/Kolkata') - interval '11 weeks',
+                 date_trunc('week', now() AT TIME ZONE 'Asia/Kolkata'),
+                 interval '1 week') AS w
+      )
+      SELECT to_char(weeks.w, 'YYYY-MM-DD') AS period,
+             COALESCE(sum(i.grand_total), 0) AS total,
+             count(i.id) AS invoices
+      FROM weeks
+      LEFT JOIN invoices i
+        ON i.invoice_date >= (weeks.w AT TIME ZONE 'Asia/Kolkata')
+       AND i.invoice_date <  ((weeks.w + interval '1 week') AT TIME ZONE 'Asia/Kolkata')
+       ${onlyTypeI}
+      GROUP BY weeks.w
+      ORDER BY weeks.w
+    `),
+    // Sales per calendar year (IST) for the last 5 years, oldest first, including empty years.
+    db.execute(sql`
+      WITH years AS (
+        SELECT generate_series(
+                 date_trunc('year', now() AT TIME ZONE 'Asia/Kolkata') - interval '4 years',
+                 date_trunc('year', now() AT TIME ZONE 'Asia/Kolkata'),
+                 interval '1 year') AS y
+      )
+      SELECT to_char(years.y, 'YYYY') AS period,
+             COALESCE(sum(i.grand_total), 0) AS total,
+             count(i.id) AS invoices
+      FROM years
+      LEFT JOIN invoices i
+        ON i.invoice_date >= (years.y AT TIME ZONE 'Asia/Kolkata')
+       AND i.invoice_date <  ((years.y + interval '1 year') AT TIME ZONE 'Asia/Kolkata')
+       ${onlyTypeI}
+      GROUP BY years.y
+      ORDER BY years.y
+    `),
   ]);
-  res.json({ data: { ...counts.rows[0], recentTransactions: recent.rows, currentRate: rate, monthlySales: monthly.rows } });
+  res.json({
+    data: {
+      ...counts.rows[0],
+      recentTransactions: recent.rows,
+      currentRate: rate,
+      monthlySales: monthly.rows,
+      weeklySales: weekly.rows,
+      yearlySales: yearly.rows,
+    },
+  });
 }

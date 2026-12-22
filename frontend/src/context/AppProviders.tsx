@@ -207,14 +207,15 @@ export function useRate() {
 /* ------------------------------------------------------------------ Mode --- */
 
 /** Which side of the business the app is showing. The whole UI follows it; default is retail. */
-export type Mode = 'retail' | 'wholesale';
+export type Mode = 'retail' | 'wholesale' | 'purchase';
 const MODE_KEY = 'smj.mode';
 const ModeContext = createContext<{ mode: Mode; setMode: (m: Mode) => void } | null>(null);
 
 export function ModeProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<Mode>(() => {
     try {
-      return localStorage.getItem(MODE_KEY) === 'wholesale' ? 'wholesale' : 'retail';
+      const saved = localStorage.getItem(MODE_KEY);
+      return saved === 'wholesale' || saved === 'purchase' ? saved : 'retail';
     } catch {
       return 'retail';
     }

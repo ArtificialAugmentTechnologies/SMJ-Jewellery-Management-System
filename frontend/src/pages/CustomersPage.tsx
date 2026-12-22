@@ -59,7 +59,7 @@ export default function CustomersPage() {
 
   return (
     <div>
-      <PageHeader title={t('customers.title')} subtitle={t('customers.subtitle')} />
+      <PageHeader title={t('customers.title')} />
       <Card>
         <Input
           placeholder={t('customers.searchPlaceholder')}

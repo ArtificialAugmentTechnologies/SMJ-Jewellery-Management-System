@@ -1,7 +1,8 @@
 import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import type { DbOrTx, Tx } from '../config/db.js';
 import {
-  CATEGORIES,
+  ALL_CATEGORIES,
+  OTHERS,
   customers,
   invoiceItems,
   invoices,
@@ -14,14 +15,16 @@ import {
 import { badRequest, conflict, notFound } from '../utils/errors.js';
 import { calculateExchange, calculateLine, fromMilligrams, fromPaise, toMilligrams, toPaise, toRate } from '../utils/money.js';
 import { getCurrentRate } from './goldRateService.js';
+import { assertBillDate } from '../utils/billDate.js';
 import { decrementStock, incrementStock, recordMovement, totalWeight } from './stockService.js';
 import { addSilverEntry, billBalance, lockParty, silverBalance } from './silverService.js';
+import { deleteOrphanedPurchases, externalPurchaseIds, saveExternalPurchase, syncExchangeProducts } from './othersService.js';
 import { fromPureUnits, pureFromCash, pureFromGross, toPureUnits, valueOfPure } from '../utils/silver.js';
 
 export interface InvoiceItemInput {
   product_id?: number | null;
   product_name?: string | null;
-  category: (typeof CATEGORIES)[number];
+  category: (typeof ALL_CATEGORIES)[number];
   metal: 'gold' | 'silver';
   description?: string | null;
   weight: string;
@@ -30,6 +33,14 @@ export interface InvoiceItemInput {
   discount: string;
   /** Purity % of the line (silver bills to shopkeepers / line members). */
   touch?: string | null;
+  /** Retail "Others" line: the shop it was bought from (internal, never on the bill). */
+  supplier_name?: string | null;
+  /** When it was bought; null = not bought yet. */
+  purchase_date?: Date | null;
+  /** On edit: the line's existing tracking record, so it is updated rather than added again. */
+  external_purchase_id?: number | null;
+  /** Piece labels scanned for this line (at most `quantity`): those exact pieces go out of stock. */
+  piece_barcodes?: string[];
 }
 
 export interface PaymentInput {
@@ -55,6 +66,10 @@ export interface ExchangeItemInput {
   touch: string;
   /** Rate per gram typed for the old item (not today's rate automatically). */
   rate: string;
+  /** Category Others: pieces received. */
+  quantity?: number;
+  /** Category Others: purity as marked or stated (925, 22K); not used in the value. */
+  purity?: string | null;
 }
 
 export interface CreateInvoiceInput {
@@ -144,6 +159,7 @@ async function computeInvoice(
       category = product.category as typeof category;
       metal = product.metal as typeof metal;
     }
+    if (!productName && category === OTHERS) throw badRequest('product_name_required', `Enter the product name on line ${index + 1}`);
     if (!productName) productName = item.description?.trim() || category;
 
     const lineRate = metal === 'silver' ? rates.silver : rates.gold;
@@ -203,6 +219,7 @@ async function computeInvoice(
       touch: fromPaise(toPaise(e.touch)),
       rate: fromPaise(toPaise(e.rate)),
       amount: fromPaise(calc.amount),
+      ...(e.category === OTHERS && e.kind !== 'silver' ? { quantity: e.quantity ?? 1, purity: e.purity?.trim() || null } : {}),
       amountPaise: calc.amount,
     };
   });
@@ -225,14 +242,14 @@ async function computeInvoice(
 /** Inserts invoice lines and deducts stock (with a "sold" movement) for lines linked to a product. */
 async function writeLines(
   tx: Tx,
-  invoice: { id: number; invoiceNumber: string; invoiceType: string; partyId: number | null },
+  invoice: { id: number; invoiceNumber: string; invoiceType: string; partyId: number | null; invoiceDate: Date },
   lines: Line[],
   userId: number,
   /** Silver bills give stock out to the party on account: logged as Stock Outward, not a sale. */
   movement: 'sold' | 'outward' = 'sold',
 ) {
   for (const line of lines) {
-    await tx.insert(invoiceItems).values({
+    const [row] = await tx.insert(invoiceItems).values({
       invoiceId: invoice.id,
       productId: line.item.product_id ?? null,
       productName: line.productName,
@@ -248,10 +265,19 @@ async function writeLines(
       totalAmount: fromPaise(line.calc.total),
       touch: line.touch,
       pureWeight: line.pure !== null ? fromPureUnits(line.pure) : null,
-    });
+    }).returning({ id: invoiceItems.id });
+
+    // "Others" typed by hand: not from stock, so track which shop it was bought from.
+    if (line.category === OTHERS && !line.item.product_id) {
+      await saveExternalPurchase(tx, invoice, { ...line.item, id: row.id, productName: line.productName, metal: line.metal }, userId);
+    }
 
     if (line.item.product_id) {
-      await decrementStock(tx, line.item.product_id, line.item.quantity, totalWeight(line.item.weight, line.item.quantity));
+      // Scanned piece labels name the exact pieces that go; the rest are picked by the server.
+      await decrementStock(tx, line.item.product_id, line.item.quantity, totalWeight(line.item.weight, line.item.quantity), {
+        ref: { type: 'invoice', id: invoice.id },
+        barcodes: line.item.piece_barcodes ?? [],
+      });
       await recordMovement(tx, {
         productId: line.item.product_id,
         movementType: movement,
@@ -275,6 +301,7 @@ async function writeLines(
  *  - records an optional initial payment.
  */
 export async function createInvoice(tx: Tx, input: CreateInvoiceInput) {
+  assertBillDate(input.invoiceDate);
   const rate = await getCurrentRate(tx);
   if (!rate) throw conflict('no_gold_rate', "Today's gold rate has not been set. Ask an administrator to update it.");
   if (input.goldRateId && input.goldRateId !== rate.id) {
@@ -354,6 +381,10 @@ export async function createInvoice(tx: Tx, input: CreateInvoiceInput) {
   const isSilverBill = silverParty && lines.every((l) => l.metal === 'silver');
   await writeLines(tx, invoice, lines, input.userId, isSilverBill ? 'outward' : 'sold');
 
+  // Old items from other shops become products (category Others); the bill keeps their product ids.
+  const received = await syncExchangeProducts(tx, invoice, exchangeItems, [], input.userId);
+  if (received !== exchangeItems) await tx.update(invoices).set({ exchangeItems: received }).where(eq(invoices.id, invoice.id));
+
   await insertPayments(tx, invoice.id, input.payments ?? [], input.userId);
 
   // Silver bill: opens the bill's own pure-silver and rupee balances.
@@ -432,7 +463,92 @@ export async function silverRateOn(db: DbOrTx, date: Date): Promise<string | nul
 export type ChildReturnInput =
   | { type: 'silver'; gross_weight: string; touch: string; rate: string }
   | { type: 'cash'; amount: string; rate: string; method?: string }
-  | { type: 'product'; product_id: number; quantity: number; touch: string; rate: string };
+  /** Pieces of a product billed on this bill group; valued as billed (touch / rate are not used). */
+  | { type: 'product'; product_id: number; quantity: number; touch?: string; rate?: string };
+
+/** Half-up a × b ÷ c for non-negative bigints. */
+const share = (a: bigint, b: bigint, c: bigint) => (c === 0n ? 0n : (2n * a * b + c) / (2n * c));
+
+export interface ReturnableProduct {
+  product_id: number;
+  product_name: string;
+  category: string;
+  billed_qty: number;
+  returned_qty: number;
+  remaining_qty: number;
+  /** Gross weight of one piece as billed (average over the group's lines), grams. */
+  weight_per_piece: string;
+  /** Average touch % as billed (pure ÷ gross). */
+  touch: string;
+  /** Rs per gram the pieces were billed at (amount ÷ gross). */
+  rate: string;
+  /** What the remaining pieces were billed at, still to come back. */
+  remaining_gross: string;
+  remaining_pure: string;
+  remaining_amount: string;
+}
+
+/**
+ * Products (by the piece) billed on a parent silver bill and its child bills, with how many pieces
+ * have come back and what is left to return. Products sold by weight come back as a silver return.
+ */
+export async function returnableProducts(db: DbOrTx, rootId: number) {
+  const r = await db.execute<{
+    product_id: number; product_name: string; category: string; billed_qty: string; billed_gross: string; billed_pure: string; billed_amount: string;
+    returned_qty: string;
+  }>(sql`
+    WITH grp AS (SELECT id FROM invoices WHERE id = ${rootId} OR parent_invoice_id = ${rootId}),
+    billed AS (
+      SELECT ii.product_id, max(p.product_name) AS product_name, max(p.category) AS category,
+             sum(ii.quantity) AS qty, sum(ii.weight * ii.quantity) AS gross,
+             sum(COALESCE(ii.pure_weight, ii.weight * ii.quantity * COALESCE(ii.touch, 100) / 100)) AS pure,
+             sum(ii.total_amount) AS amount
+      FROM invoice_items ii
+      JOIN grp ON grp.id = ii.invoice_id
+      JOIN products p ON p.id = ii.product_id
+      WHERE ii.metal = 'silver' AND p.stock_unit <> 'gram'
+      GROUP BY ii.product_id
+    ),
+    -- Pieces back so far: the stock movement every product return writes (no extra column needed).
+    returned AS (
+      SELECT m.product_id, sum(m.quantity) AS qty
+      FROM stock_movements m JOIN grp ON grp.id = m.reference_id
+      WHERE m.reference_type = 'invoice' AND m.movement_type = 'returned'
+      GROUP BY m.product_id
+    )
+    SELECT b.product_id, b.product_name, b.category,
+           b.qty::text AS billed_qty, b.gross::text AS billed_gross, b.pure::text AS billed_pure, b.amount::text AS billed_amount,
+           COALESCE(r.qty, 0)::text AS returned_qty
+    FROM billed b LEFT JOIN returned r ON r.product_id = b.product_id
+    ORDER BY b.product_name
+  `);
+  return r.rows.map((x): ReturnableProduct => {
+    const billedQty = Number(x.billed_qty);
+    const returnedQty = Number(x.returned_qty);
+    const gross = toMilligrams(x.billed_gross);
+    const pure = toPureUnits(x.billed_pure);
+    const amount = toPaise(x.billed_amount);
+    const less = (a: bigint, b: bigint) => (a > b ? a - b : 0n);
+    // What has come back is valued as billed: its share of the billed totals.
+    const back = (total: bigint) => share(total, BigInt(Math.min(returnedQty, billedQty)), BigInt(billedQty));
+    return {
+      product_id: Number(x.product_id),
+      product_name: x.product_name,
+      category: x.category,
+      billed_qty: billedQty,
+      returned_qty: returnedQty,
+      remaining_qty: Math.max(billedQty - returnedQty, 0),
+      weight_per_piece: fromMilligrams(share(gross, 1n, BigInt(billedQty))),
+      // pure (0.1 mg) ÷ gross (mg) × 100 %, in hundredths: pure × 1000 ÷ gross
+      touch: (Number(share(pure, 1000n, gross)) / 100).toFixed(2),
+      // paise ÷ mg = Rs per g; to 5 decimals: amount × 1000 ÷ gross (in 1/100000 Rs)
+      rate: (Number(share(amount, 1000n * 1000n, gross)) / 100_000).toFixed(5),
+      remaining_gross: fromMilligrams(less(gross, back(gross))),
+      remaining_pure: fromPureUnits(less(pure, back(pure))),
+      remaining_amount: fromPaise(less(amount, back(amount))),
+    };
+  });
+}
 
 export interface ChildBillInput {
   parentId: number;
@@ -458,6 +574,7 @@ export interface ChildBillInput {
  * Each return gets its own receipt. The pure balance of the bill group may not go below zero.
  */
 export async function createChildBill(tx: Tx, input: ChildBillInput) {
+  assertBillDate(input.date);
   if (!input.items.length && !input.returns.length) {
     throw badRequest('empty_child_bill', 'Add silver taken or something returned');
   }
@@ -545,7 +662,7 @@ export async function createChildBill(tx: Tx, input: ChildBillInput) {
   }
 
   for (const r of input.returns) {
-    if (toRate(r.rate) <= 0n) throw badRequest('no_silver_rate', 'Enter the silver rate for this return');
+    if (r.type !== 'product' && toRate(r.rate) <= 0n) throw badRequest('no_silver_rate', 'Enter the silver rate for this return');
     if (r.type === 'cash') {
       await addSilverEntry(tx, {
         partyId,
@@ -578,23 +695,41 @@ export async function createChildBill(tx: Tx, input: ChildBillInput) {
       const [product] = await tx.select().from(products).where(eq(products.id, r.product_id));
       if (!product) throw notFound('Product');
       if (product.stockUnit === 'gram') throw badRequest('sold_by_weight', 'Return silver by weight as a pure silver return');
-      const gross = totalWeight(product.weight, r.quantity);
-      const pure = pureFromGross(gross, r.touch);
+      // Pieces come back at exactly what they were billed at: their share of the billed gross, pure
+      // and amount (the last pieces take whatever is left, so a full return clears to the paisa).
+      // Read inside the transaction, so earlier returns in this same bill are already counted.
+      const billed = (await returnableProducts(tx, parent.id)).find((x) => x.product_id === product.id);
+      if (!billed) throw badRequest('not_on_bill', `${product.productName} was not billed on ${parent.invoiceNumber}`);
+      if (r.quantity > billed.remaining_qty) {
+        throw badRequest(
+          'return_exceeds_billed',
+          `Only ${billed.remaining_qty} of ${billed.billed_qty} ${product.productName} can be returned on this bill`,
+          { remaining: billed.remaining_qty, requested: r.quantity },
+        );
+      }
+      const left = BigInt(billed.remaining_qty);
+      const q = BigInt(r.quantity);
+      const grossMg = share(toMilligrams(billed.remaining_gross), q, left);
+      const pure = share(toPureUnits(billed.remaining_pure), q, left);
+      const amount = share(toPaise(billed.remaining_amount), q, left);
+      const gross = fromMilligrams(grossMg);
+      const touch = Math.min(Math.max(Number(share(pure, 1000n, grossMg)) / 100, 0.01), 100).toFixed(2);
       await addSilverEntry(tx, {
         partyId,
         invoiceId: child.id,
         type: 'product_return',
         date,
         grossWeight: gross,
-        touch: r.touch,
-        amount: fromPaise(valueOfPure(pure, r.rate)),
-        silverRate: r.rate,
+        touch,
+        amount: fromPaise(amount),
+        silverRate: billed.rate,
         pure,
         pieces: r.quantity,
         notes: `${product.productName} x ${r.quantity} returned - ${invoiceNumber}`,
         userId: input.userId,
       });
-      await incrementStock(tx, product.id, r.quantity);
+      // Pieces sold on the parent bill come back with their own labels.
+      await incrementStock(tx, product.id, r.quantity, '0', { type: 'invoice', id: parent.id });
       await recordMovement(tx, {
         productId: product.id,
         movementType: 'returned',
@@ -746,12 +881,14 @@ export async function updateInvoice(tx: Tx, id: number, input: UpdateInvoiceInpu
   const [invoice] = await tx.select().from(invoices).where(eq(invoices.id, id));
   // A silver bill is kept exactly as created; corrections are adjustments on its ledger.
   await assertNotSilverBill(tx, id);
+  assertBillDate(input.invoiceDate, invoice.invoiceDate);
 
   // Put back stock taken by the old lines.
   const oldItems = await tx.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, id));
   for (const old of oldItems) {
     if (!old.productId) continue;
-    await incrementStock(tx, old.productId, old.quantity, totalWeight(old.weight, old.quantity));
+    // The same pieces come back (and are given out again first when the lines are written again).
+    await incrementStock(tx, old.productId, old.quantity, totalWeight(old.weight, old.quantity), { type: 'invoice', id });
     await recordMovement(tx, {
       productId: old.productId,
       movementType: 'returned',
@@ -770,7 +907,11 @@ export async function updateInvoice(tx: Tx, id: number, input: UpdateInvoiceInpu
     gold: invoice.goldRatePerGram,
     silver: invoice.silverRatePerGram,
   }, input.exchangeItems ?? ((invoice.exchangeItems ?? []) as ExchangeItemInput[]));
-  await writeLines(tx, invoice, lines, input.userId);
+  const billed = { ...invoice, invoiceDate: input.invoiceDate ?? invoice.invoiceDate };
+  await writeLines(tx, billed, lines, input.userId);
+  // Tracking records of "Others" lines taken off the bill go with them.
+  if (oldItems.some((i) => i.category === OTHERS && !i.productId)) await deleteOrphanedPurchases(tx, id);
+  const received = await syncExchangeProducts(tx, billed, exchangeItems, invoice.exchangeItems ?? [], input.userId);
 
   // Payments: the edit form states the total paid; otherwise keep what was recorded.
   let paid: bigint;
@@ -801,7 +942,7 @@ export async function updateInvoice(tx: Tx, id: number, input: UpdateInvoiceInpu
       sellerGstin: input.sellerGstin === undefined ? invoice.sellerGstin : input.sellerGstin,
       customerGstin: input.customerGstin === undefined ? invoice.customerGstin : input.customerGstin,
       gstAmount: fromPaise(totals.gstAmount),
-      exchangeItems,
+      exchangeItems: received,
       exchangeAmount: fromPaise(totals.exchangeAmount),
       grandTotal: fromPaise(totals.grandTotal),
       amountPaid: fromPaise(paid),
@@ -877,7 +1018,10 @@ export async function getInvoiceDetail(db: DbOrTx, id: number) {
     .leftJoin(users, eq(users.id, invoices.createdBy))
     .where(eq(invoices.id, id));
   if (!inv) throw notFound('Invoice');
-  const items = await db.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, id)).orderBy(asc(invoiceItems.id));
+  const itemRows = await db.select().from(invoiceItems).where(eq(invoiceItems.invoiceId, id)).orderBy(asc(invoiceItems.id));
+  // "Others" lines carry only the id of their tracking record; the supplier never goes out with a bill.
+  const tracked = itemRows.some((i) => i.category === OTHERS && !i.productId) ? await externalPurchaseIds(db, id) : null;
+  const items = tracked ? itemRows.map((i) => ({ ...i, externalPurchaseId: tracked.get(i.id) ?? null })) : itemRows;
   const paymentRows = await db
     .select({
       id: payments.id,
@@ -919,10 +1063,15 @@ export async function getInvoiceDetail(db: DbOrTx, id: number) {
     };
     silverReturns = (
       await db.execute(sql`
-        SELECT id, receipt_number, entry_type, entry_date, gross_weight, touch, pure_weight, amount, silver_rate, pieces, notes
-        FROM silver_ledger
-        WHERE invoice_id = ${id} AND entry_type IN ('cash', 'return', 'product_return')
-        ORDER BY entry_date, id
+        SELECT l.id, l.receipt_number, l.entry_type, l.entry_date, l.gross_weight, l.touch, l.pure_weight, l.amount, l.silver_rate, l.pieces, l.notes,
+               -- Product returns: the product, from the stock movement written with the return.
+               (SELECT p.product_name FROM stock_movements m JOIN products p ON p.id = m.product_id
+                WHERE l.entry_type = 'product_return' AND m.reference_type = 'invoice' AND m.reference_id = l.invoice_id
+                  AND m.movement_type = 'returned' AND m.quantity = l.pieces AND m.weight = l.gross_weight
+                ORDER BY m.id LIMIT 1) AS product_name
+        FROM silver_ledger l
+        WHERE l.invoice_id = ${id} AND l.entry_type IN ('cash', 'return', 'product_return')
+        ORDER BY l.entry_date, l.id
       `)
     ).rows;
     if (inv.invoice.parentInvoiceId) {
@@ -939,8 +1088,44 @@ export async function getInvoiceDetail(db: DbOrTx, id: number) {
         .orderBy(asc(invoices.invoiceDate), asc(invoices.id));
     }
   }
+  // Party's whole silver account around this bill (like an estimate's "Old balance" / "Bill closing"):
+  // old = every entry made before this bill's first entry; closing = old + this bill's own entries.
+  // Positive = the party has to give; negative = the shop has to give.
+  let partyBalance = null;
+  if (inv.invoice.partyId) {
+    const r = await db.execute<{ first_id: number | null; old_pure: string; old_amount: string; bill_pure: string; bill_amount: string }>(sql`
+      WITH first AS (SELECT min(id) AS id FROM silver_ledger WHERE invoice_id = ${id}),
+      signed AS (
+        SELECT l.id, l.invoice_id,
+               CASE WHEN l.entry_type IN ('purchase', 'issue', 'bill', 'adjust_add') THEN 1 ELSE -1 END AS s,
+               l.pure_weight,
+               -- Older entries (silver given before bills carried rupees) have no amount: value their
+               -- pure silver at their own rate, else at this bill's rate.
+               COALESCE(l.amount, round(l.pure_weight * COALESCE(l.silver_rate, ${inv.invoice.silverRatePerGram}::numeric), 2)) AS amount
+        FROM silver_ledger l WHERE l.party_id = ${inv.invoice.partyId}
+      )
+      SELECT (SELECT id FROM first) AS first_id,
+             COALESCE(sum(s * pure_weight) FILTER (WHERE id < (SELECT id FROM first)), 0)::text AS old_pure,
+             COALESCE(sum(s * amount) FILTER (WHERE id < (SELECT id FROM first)), 0)::text AS old_amount,
+             COALESCE(sum(s * pure_weight) FILTER (WHERE invoice_id = ${id}), 0)::text AS bill_pure,
+             COALESCE(sum(s * amount) FILTER (WHERE invoice_id = ${id}), 0)::text AS bill_amount
+      FROM signed
+    `);
+    const b = r.rows[0];
+    if (b?.first_id) {
+      const oldPure = toPureUnits(b.old_pure);
+      const oldAmount = toPaise(b.old_amount);
+      partyBalance = {
+        old_pure: fromPureUnits(oldPure),
+        old_amount: fromPaise(oldAmount),
+        closing_pure: fromPureUnits(oldPure + toPureUnits(b.bill_pure)),
+        closing_amount: fromPaise(oldAmount + toPaise(b.bill_amount)),
+      };
+    }
+  }
   return {
     ...inv.invoice,
+    partyBalance,
     customer: inv.customer?.id ? inv.customer : null,
     party: inv.party?.id ? inv.party : null,
     createdByName: inv.createdByName,

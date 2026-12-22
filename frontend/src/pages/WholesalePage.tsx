@@ -29,7 +29,6 @@ export default function WholesalePage() {
     <div>
       <PageHeader
         title={t('wholesale.title')}
-        subtitle={t('wholesale.subtitle')}
         actions={
           <>
             {isAdmin && FEATURES.stockDistribution && (

@@ -62,14 +62,14 @@ after(async () => {
 });
 
 describe('Database', () => {
-  it('has exactly the 14 application tables in public schema', async () => {
+  it('has exactly the 19 application tables in public schema', async () => {
     const rows = await query<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name`,
     );
     assert.deepEqual(
       rows.map((r) => r.table_name),
       [
-        'customers', 'gold_rates', 'invoice_items', 'invoices', 'payments', 'products', 'silver_ledger',
+        'customers', 'external_purchases', 'gold_rates', 'invoice_items', 'invoices', 'payments', 'product_exchange_details', 'product_pieces', 'products', 'purchase_lines', 'purchases', 'silver_ledger',
         'stock_movements', 'store_settings', 'users', 'wholesale_distribution_items', 'wholesale_distributions', 'wholesale_parties',
         'wholesale_settlements',
       ],
@@ -695,8 +695,11 @@ describe('Dashboard and reports', () => {
   }
 
   it('daily sales totals add up', async () => {
+    // One row per customer / party for each day: the day's rows add up to every bill of the day.
     const r = await api('GET', '/reports/daily-sales');
-    assert.equal(Number(r.body.data[0].grand_total), 167510 + 7200 + 13390 + 7200 + 182000);
+    const day = r.body.data[0].period;
+    const total = r.body.data.filter((x: Json) => x.period === day).reduce((a: number, x: Json) => a + Number(x.grand_total), 0);
+    assert.equal(total, 167510 + 7200 + 13390 + 7200 + 182000);
   });
 
   it('unknown report is rejected', async () => {
@@ -901,6 +904,8 @@ describe('Silver bills: original bill, payment receipts, silver returns and ledg
   const kolusu = (weight: string, quantity: number, touch?: string) => ({
     category: 'Anklet', metal: 'silver', product_name: 'Kolusu', weight, quantity, making_charges: '0', discount: '0', ...(touch ? { touch } : {}),
   });
+  // Day 1 = 3 days ago, day 2 = 2 days ago, day 3 = yesterday (bills can be dated up to 10 days back).
+  const day = (n: 1 | 2 | 3) => new Date(Date.now() - (4 - n) * 86_400_000).toISOString();
 
   before(async () => {
     const s = await api('POST', '/wholesale/parties', { name: 'Ledger Shop', mobile_number: '9345678921', party_type: 'shopkeeper' });
@@ -910,8 +915,8 @@ describe('Silver bills: original bill, payment receipts, silver returns and ledg
     partyId = p.body.data.id;
   });
 
-  it('Dec 1: the original bill opens a 4,000 g pure balance and is saved as created', async () => {
-    const r = await api('POST', '/invoices/wholesale', { party_id: shopId, items: [kolusu('1000', 4, '100')], payments: [] });
+  it('day 1: the original bill opens a 4,000 g pure balance and is saved as created', async () => {
+    const r = await api('POST', '/invoices/wholesale', { party_id: shopId, items: [kolusu('1000', 4, '100')], payments: [], invoice_date: day(1) });
     assert.equal(r.status, 201, JSON.stringify(r.body));
     billId = r.body.data.id;
     assert.equal(r.body.data.items[0].touch, '100.00');
@@ -927,12 +932,20 @@ describe('Silver bills: original bill, payment receipts, silver returns and ledg
     assert.equal((await api('GET', `/wholesale/parties/${shopId}`)).body.data.stats.outstanding, r.body.data.grandTotal);
   });
 
-  it('Dec 2: a later payment of Rs 50,000 at Rs 178.57/g gets its own receipt and takes 280 g off', async () => {
+  it('nothing can be paid or returned on a bill before the day it was made', async () => {
+    const early = await api('POST', `/wholesale/bills/${billId}/entries`, {
+      type: 'cash', amount: '1000', silver_rate: '178.57', date: new Date(Date.now() - 5 * 86_400_000).toISOString(),
+    }, staffToken);
+    assert.deepEqual([early.status, early.body.error.code], [400, 'date_before_bill']);
+    assert.equal((await api('GET', `/wholesale/bills/${billId}`)).body.data.entries.length, 1);
+  });
+
+  it('day 2: a later payment of Rs 50,000 at Rs 178.57/g gets its own receipt and takes 280 g off', async () => {
     const pay = await api('POST', `/wholesale/bills/${billId}/entries`, {
-      type: 'cash', amount: '50000', silver_rate: '178.57', date: '2026-12-02T10:00:00.000Z', client_ref: 'bill-pay-1',
+      type: 'cash', amount: '50000', silver_rate: '178.57', date: day(2), client_ref: 'bill-pay-1',
     }, staffToken);
     assert.equal(pay.status, 201, JSON.stringify(pay.body));
-    assert.match(pay.body.data.entry.receiptNumber, /^SMJ-PR-2026-\d{5}$/);
+    assert.match(pay.body.data.entry.receiptNumber, /^SMJ-PR-\d{4}-\d{5}$/);
     assert.equal(pay.body.data.entry.invoiceId, billId); // linked to the original bill
     assert.equal(pay.body.data.summary.pure_outstanding, '3719.9978');
     // Repeating the same request does not pay twice.
@@ -946,10 +959,10 @@ describe('Silver bills: original bill, payment receipts, silver returns and ledg
     assert.equal(receipt.balance_after, '3719.9978');
   });
 
-  it('Dec 3: 2,000 g returned at 85% touch gets a silver return receipt; 2,020 g is left', async () => {
-    const ret = await api('POST', `/wholesale/bills/${billId}/entries`, { type: 'return', gross_weight: '2000', touch: '85', date: '2026-12-03T10:00:00.000Z' }, staffToken);
+  it('day 3: 2,000 g returned at 85% touch gets a silver return receipt; 2,020 g is left', async () => {
+    const ret = await api('POST', `/wholesale/bills/${billId}/entries`, { type: 'return', gross_weight: '2000', touch: '85', date: day(3) }, staffToken);
     assert.equal(ret.status, 201, JSON.stringify(ret.body));
-    assert.match(ret.body.data.entry.receiptNumber, /^SMJ-SR-2026-\d{5}$/);
+    assert.match(ret.body.data.entry.receiptNumber, /^SMJ-SR-\d{4}-\d{5}$/);
     assert.equal(ret.body.data.entry.pureWeight, '1700.0000');
     assert.equal(ret.body.data.summary.pure_outstanding, '2019.9978'); // 2,020 g
 
@@ -1127,6 +1140,55 @@ describe('Parent and child bills: two balances and stock in / out', () => {
     const childId = (await api('GET', `/wholesale/bills/${parentId}`)).body.data.children[0].id;
     assert.equal((await api('POST', `/wholesale/bills/${childId}/children`, { returns: [{ type: 'cash', amount: '1', rate: '100' }] })).body.error.code, 'not_parent_bill');
   });
+
+  it('product return: only pieces billed on this bill, valued exactly as billed, back into stock', async () => {
+    const acct = (await api('GET', `/wholesale/bills/${parentId}`)).body.data;
+    const k = acct.returnable.find((x: Json) => x.product_id === kolusuId);
+    assert.deepEqual(
+      { billed: k.billed_qty, returned: k.returned_qty, left: k.remaining_qty, w: k.weight_per_piece, touch: k.touch },
+      { billed: 10, returned: 2, left: 8, w: '15.000', touch: '85.00' },
+    );
+    // Products sold by weight come back as a silver return instead.
+    assert.equal(acct.returnable.some((x: Json) => x.product_id === barId), false);
+
+    const child = (returns: Json[]) => api('POST', `/wholesale/bills/${parentId}/children`, { returns }, staffToken);
+    // More pieces than are left (also split over two lines), or a product never billed here, is refused.
+    assert.equal((await child([{ type: 'product', product_id: kolusuId, quantity: 9 }])).body.error.code, 'return_exceeds_billed');
+    assert.equal(
+      (await child([{ type: 'product', product_id: kolusuId, quantity: 5 }, { type: 'product', product_id: kolusuId, quantity: 4 }])).body.error.code,
+      'return_exceeds_billed',
+    );
+    const toe = await api('POST', '/stock/inward', { product_name: 'Toe Ring', category: 'Ring', metal: 'silver', weight: '3', quantity: 5, purchase_price: '300' });
+    assert.equal((await child([{ type: 'product', product_id: toe.body.data.product.id, quantity: 1 }])).body.error.code, 'not_on_bill');
+    assert.equal((await api('GET', `/wholesale/bills/${parentId}`)).body.data.children.length, 2); // nothing saved
+
+    // 4 of the 8 left: 4 x 15 g = 60 g at 85% = 51 g pure, at the amount they were billed at.
+    const stockBefore = (await stockOf(kolusuId)).quantity;
+    const c = await child([{ type: 'product', product_id: kolusuId, quantity: 4 }]);
+    assert.equal(c.status, 201, JSON.stringify(c.body));
+    const ret = c.body.data.silverReturns[0];
+    assert.equal(ret.entry_type, 'product_return');
+    assert.equal(ret.pieces, 4);
+    assert.equal(ret.gross_weight, '60.000');
+    assert.equal(ret.pure_weight, '51.0000');
+    assert.ok(Math.abs(Number(ret.amount) - 60 * rate) < 0.02, `${ret.amount} vs ${60 * rate}`);
+    assert.equal((await stockOf(kolusuId)).quantity, stockBefore + 4);
+    const [mv] = await query<{ movement_type: string; quantity: number }>(
+      `SELECT movement_type, quantity FROM stock_movements WHERE reference_type = 'invoice' AND reference_id = $1`,
+      [c.body.data.id],
+    );
+    assert.deepEqual({ ...mv }, { movement_type: 'returned', quantity: 4 });
+
+    // The last 4 clear what is left of the line exactly: 10 pieces billed, 10 back, nothing left over.
+    const last = await child([{ type: 'product', product_id: kolusuId, quantity: 4 }]);
+    assert.equal(last.status, 201, JSON.stringify(last.body));
+    const after = (await api('GET', `/wholesale/bills/${parentId}`)).body.data;
+    const k2 = after.returnable.find((x: Json) => x.product_id === kolusuId);
+    assert.equal(k2.remaining_qty, 0);
+    assert.equal(k2.remaining_pure, '0.0000');
+    assert.equal(k2.remaining_amount, '0.00');
+    assert.equal(after.summary.product_return_pure, '127.5000'); // all of 10 x 15 g x 85%
+  });
 });
 
 describe('Silver return: value from weight, touch and rate; deducted from both balances', () => {
@@ -1142,7 +1204,7 @@ describe('Silver return: value from weight, touch and rate; deducted from both b
     const [rawBefore] = await query<{ w: string }>(`SELECT COALESCE(sum(stock_weight), 0)::text AS w FROM products WHERE category = 'Bullion' AND product_name = 'Raw Silver'`);
 
     const ret = await api('POST', `/wholesale/bills/${bill.body.data.id}/entries`, {
-      type: 'return', gross_weight: '2000', touch: '85', silver_rate: '200', date: '2026-12-03T10:00:00.000Z',
+      type: 'return', gross_weight: '2000', touch: '85', silver_rate: '200', date: new Date().toISOString(),
     });
     assert.equal(ret.status, 201, JSON.stringify(ret.body));
     assert.equal(ret.body.data.entry.pureWeight, '1700.0000');
@@ -1158,5 +1220,484 @@ describe('Silver return: value from weight, touch and rate; deducted from both b
     assert.equal(auto.status, 201, JSON.stringify(auto.body));
     const rate = Number((await api('GET', '/gold-rates/on')).body.data.silverRatePerGram);
     assert.equal(Number(auto.body.data.entry.amount), Math.round(90 * rate * 100) / 100);
+  });
+});
+
+describe('Bill dates and purchase bills', () => {
+  const daysAgo = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString();
+
+  it('accepts today and up to 10 days back; refuses future dates and older dates', async () => {
+    const c = await api('POST', '/customers', { name: 'Date Rule', mobile_number: '9000011122' });
+    const bill = (date: string) =>
+      api('POST', '/invoices/retail', {
+        customer_id: c.body.data.id,
+        items: [{ category: 'Ring', metal: 'silver', product_name: 'Ring', weight: '1', quantity: 1, making_charges: '0', discount: '0' }],
+        invoice_date: date,
+      });
+    assert.equal((await bill(daysAgo(9))).status, 201);
+    assert.equal((await bill(daysAgo(2))).body.error?.code, undefined);
+    assert.equal((await bill(daysAgo(-2))).body.error.code, 'future_date');
+    assert.equal((await bill(daysAgo(12))).body.error.code, 'date_too_old');
+  });
+
+  it('works out pure 1 - pure 2 and the balance amount at the silver rate', async () => {
+    const r = await api('POST', '/purchases', {
+      supplier_name: 'Badsha',
+      silver_rate: '200',
+      lines: [
+        { type: 'item', item_name: 'Pat', weight: '1000', touch: '90' }, // 900 g pure
+        { type: 'metal', weight: '500', touch: '100' }, // 500 g pure back
+        { type: 'cash', amount: '20000' }, // 100 g pure at Rs 200/g
+      ],
+    }, staffToken);
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    const p = r.body.data;
+    assert.match(p.purchase_number, /^SMJ-P-\d{4}-\d{5}$/);
+    assert.equal(p.pure_in, '900.0000');
+    assert.equal(p.pure_out, '600.0000');
+    assert.equal(p.balance_pure, '300.0000');
+    assert.equal(p.balance_amount, '60000.00');
+    assert.equal(p.lines.length, 3);
+
+    // More given back than bought: the supplier has to give (negative balance).
+    const neg = await api('POST', '/purchases', {
+      supplier_name: 'Badsha', silver_rate: '200',
+      lines: [{ type: 'item', item_name: 'Pat', weight: '100', touch: '50' }, { type: 'metal', weight: '100', touch: '100' }],
+    });
+    assert.equal(neg.body.data.balance_pure, '-50.0000');
+    assert.equal(neg.body.data.balance_amount, '-10000.00');
+
+    // GST: 3% of the silver bought, in the balance amount only.
+    const gstBill = {
+      supplier_name: 'Gst Supplier', silver_rate: '200', gst_type: 'cgst_sgst', seller_gstin: '33abcde1234f1z5', supplier_gstin: '33ABCDE1234F1Z5',
+      lines: [{ type: 'item', item_name: 'Pat', weight: '1000', touch: '90' }, { type: 'metal', weight: '900', touch: '100' }],
+    };
+    const g = await api('POST', '/purchases', gstBill);
+    assert.equal(g.status, 201, JSON.stringify(g.body));
+    assert.equal(g.body.data.gst_rate, '3.00');
+    assert.equal(g.body.data.gst_amount, '5400.00');
+    assert.equal(g.body.data.balance_pure, '0.0000');
+    assert.equal(g.body.data.balance_amount, '5400.00');
+    assert.equal(g.body.data.seller_gstin, '33ABCDE1234F1Z5');
+    assert.equal((await api('POST', '/purchases', { ...gstBill, supplier_gstin: 'BAD' })).status, 400);
+    assert.equal(p.gst_type, 'none');
+    assert.equal(p.gst_amount, '0.00');
+
+    const list = await api('GET', '/purchases?search=badsha');
+    assert.equal(list.body.total, 2);
+    assert.equal((await api('POST', '/purchases', { supplier_name: 'X', lines: [{ type: 'cash', amount: '5' }] })).body.error.code, 'no_items');
+    assert.equal(
+      (await api('POST', '/purchases', { supplier_name: 'X', purchase_date: daysAgo(-3), lines: [{ type: 'item', item_name: 'a', weight: '1', touch: '90' }] })).body.error.code,
+      'future_date',
+    );
+  });
+});
+
+describe('Others: products bought from another shop for a retail customer', () => {
+  let customerId = 0;
+  let bill: Json;
+  const peacock = (extra: Json = {}) => ({
+    category: 'Others', metal: 'silver', product_name: 'Silver Peacock Design', weight: '250', quantity: 1,
+    making_charges: '500', discount: '100', supplier_name: 'ABC Jewellery', purchase_date: new Date().toISOString(), ...extra,
+  });
+  const track = async (q = '') => (await api('GET', `/external-purchases?invoice_id=${bill.id}${q}`)).body;
+
+  before(async () => {
+    const c = await api('POST', '/customers', { name: 'Outside Buyer', mobile_number: '9345670001' });
+    assert.equal(c.status, 201, JSON.stringify(c.body));
+    customerId = c.body.data.id;
+  });
+
+  it('needs a product name and a supplier, and is for retail bills only', async () => {
+    const sell = (item: Json) => api('POST', '/invoices/retail', { customer_id: customerId, items: [item], payments: [] });
+    assert.equal((await sell(peacock({ product_name: ' ' }))).body.error.code, 'product_name_required');
+    assert.equal((await sell(peacock({ supplier_name: ' ' }))).body.error.code, 'supplier_required');
+    assert.equal((await sell(peacock({ weight: '0' }))).status, 400);
+    assert.equal((await sell(peacock({ purchase_date: new Date(Date.now() + 5 * 86_400_000).toISOString() }))).status, 400);
+    const p = await api('POST', '/wholesale/parties', { name: 'Others Party', mobile_number: '9345670002', party_type: 'party' });
+    const w = await api('POST', '/invoices/wholesale', { party_id: p.body.data.id, items: [peacock()], payments: [] });
+    assert.equal(w.body.error.code, 'others_retail_only');
+    // Nothing was kept from the refused bills.
+    assert.equal((await query<{ n: number }>('SELECT count(*)::int AS n FROM external_purchases'))[0].n, 0);
+  });
+
+  it('bills it like any other product, without stock and without the supplier', async () => {
+    const before = await query('SELECT count(*)::int AS n FROM stock_movements');
+    const r = await api('POST', '/invoices/retail', { customer_id: customerId, items: [peacock()], payments: [] }, staffToken);
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    bill = r.body.data;
+    assert.equal(bill.items[0].productName, 'Silver Peacock Design');
+    assert.equal(bill.items[0].weight, '250.000');
+    assert.equal(Number(bill.grandTotal), 250 * Number(bill.silverRatePerGram) + 500 - 100);
+    assert.deepEqual(await query('SELECT count(*)::int AS n FROM stock_movements'), before);
+    // The supplier is nowhere in what the bill sends out.
+    assert.ok(!JSON.stringify(r.body).includes('ABC Jewellery'));
+    assert.ok(!JSON.stringify((await api('GET', `/invoices/${bill.id}`)).body).includes('ABC Jewellery'));
+  });
+
+  it('is tracked with its bill, customer and supplier', async () => {
+    const { data, total, summary } = await track();
+    assert.equal(total, 1);
+    assert.match(data[0].purchase_number, /^SMJ-X-\d{4}-\d{5}$/);
+    assert.equal(data[0].invoice_number, bill.invoiceNumber);
+    assert.equal(data[0].customer_name, 'Outside Buyer');
+    assert.equal(data[0].supplier_name, 'ABC Jewellery');
+    assert.equal(data[0].status, 'purchased');
+    assert.equal(data[0].id, bill.items[0].externalPurchaseId);
+    assert.deepEqual([summary.products, Number(summary.weight), summary.pending, summary.completed], [1, 250, 0, 0]);
+    for (const q of ['&supplier=abc', '&customer=outside', '&product=peacock', '&status=purchased', `&search=${bill.invoiceNumber}`]) {
+      assert.equal((await track(q)).total, 1, q);
+    }
+    for (const q of ['&supplier=xyz', '&status=pending', '&from=2099-01-01', '&to=2001-01-01']) assert.equal((await track(q)).total, 0, q);
+  });
+
+  it('editing the bill updates the record instead of adding another', async () => {
+    const recId = bill.items[0].externalPurchaseId;
+    await api('PATCH', `/external-purchases/${recId}`, { status: 'completed', notes: 'Paid ABC' });
+    const put = (items: Json[]) => api('PUT', `/invoices/${bill.id}`, { items, payments: [] });
+    // The line only sends the record's id: the supplier, date and status stay.
+    const same = { category: 'Others', metal: 'silver', product_name: 'Silver Peacock Design', weight: '240', quantity: 2, external_purchase_id: recId };
+    assert.equal((await put([same])).status, 200);
+    let { data } = await track();
+    assert.equal(data.length, 1);
+    assert.deepEqual(
+      [data[0].id, data[0].supplier_name, data[0].status, data[0].quantity, data[0].total_weight, data[0].notes],
+      [recId, 'ABC Jewellery', 'completed', 2, '480.000', 'Paid ABC'],
+    );
+    // A second line is a new purchase; a repeated id does not take over the first one.
+    assert.equal((await put([same, { ...peacock({ product_name: 'Silver Lamp', purchase_date: null }), external_purchase_id: recId }])).status, 200);
+    data = (await track()).data;
+    assert.equal(data.length, 2);
+    assert.equal(data.find((x: Json) => x.product_name === 'Silver Lamp').status, 'pending');
+    assert.equal((await track()).summary.products, 2); // pending pieces are not bought yet
+    // Taken off the bill: its record goes too.
+    assert.equal((await put([same])).status, 200);
+    assert.deepEqual((await track()).data.map((x: Json) => x.id), [recId]);
+  });
+
+  it('a pending purchase has no date; marking it purchased dates it', async () => {
+    const id = bill.items[0].externalPurchaseId;
+    const set = async (b: Json) => (await api('PATCH', `/external-purchases/${id}`, b)).body.data;
+    assert.equal((await set({ status: 'pending' })).purchase_date, null);
+    assert.ok((await set({ status: 'purchased' })).purchase_date);
+    assert.equal((await api('PATCH', `/external-purchases/${id}`, { status: 'lost' })).status, 400);
+    assert.equal((await api('PATCH', `/external-purchases/${id}`, { supplier_name: ' ' })).status, 400);
+    assert.equal((await api('GET', '/external-purchases/999999')).status, 404);
+    assert.equal((await api('GET', '/external-purchases', undefined, '')).status, 401);
+  });
+});
+
+describe('Others: old items from another shop taken in exchange become products', () => {
+  let customerId = 0;
+  let bill: Json;
+  let productId = 0;
+  const bowl = (extra: Json = {}) => ({
+    category: 'Others', metal: 'silver', item_name: 'Old Silver Bowl', weight: '100', less_weight: '4', touch: '80', rate: '100', quantity: 3, purity: '925', ...extra,
+  });
+  const line = { category: 'Others', metal: 'silver', product_name: 'Silver Plate', weight: '1000', quantity: 1, supplier_name: 'XYZ' };
+  const others = async () => (await api('GET', '/products?category=Others')).body.data as Json[];
+  const put = (exchange_items: Json[] | undefined) =>
+    api('PUT', `/invoices/${bill.id}`, { items: [{ ...line, external_purchase_id: bill.items[0].externalPurchaseId }], payments: [], exchange_items });
+
+  before(async () => {
+    customerId = (await api('POST', '/customers', { name: 'Exchange Giver', mobile_number: '9345670003' })).body.data.id;
+  });
+
+  it('adds the item to Products under Others, with its weights, touch and value', async () => {
+    const r = await api('POST', '/invoices/retail', { customer_id: customerId, items: [line], payments: [], exchange_items: [bowl()] });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    bill = r.body.data;
+    assert.equal(bill.exchangeAmount, '7680.00'); // (100 - 4) x 80% x 100, as before
+    const list = await others();
+    assert.equal(list.length, 1);
+    const p = list[0];
+    productId = p.id;
+    assert.equal(bill.exchangeItems[0].product_id, productId);
+    assert.deepEqual([p.productName, p.metal, p.quantity, p.weight, p.purchasePrice], ['Old Silver Bowl', 'silver', 3, '33.333', '2560.00']);
+    const e = p.exchange;
+    assert.deepEqual(
+      [e.pieces, e.grossWeight, e.lessWeight, e.netWeight, e.touch, e.pureWeight, e.rate, e.value, e.purity, e.invoiceId, e.invoiceNumber],
+      [3, '100.000', '4.000', '96.000', '80.00', '76.8000', '100.00', '7680.00', '925', bill.id, bill.invoiceNumber],
+    );
+    // Other categories are unchanged, and the full list still has everything.
+    assert.ok((await api('GET', '/products?category=Chain')).body.data.every((x: Json) => x.category === 'Chain' && !x.exchange));
+    assert.ok((await api('GET', '/products')).body.data.some((x: Json) => x.id === productId));
+  });
+
+  it('saving the bill again does not add it twice', async () => {
+    assert.equal((await put(bill.exchangeItems)).status, 200);
+    assert.equal((await put(undefined)).status, 200); // exchange items left as they are
+    assert.equal((await put([bowl({ product_id: productId })])).status, 200);
+    const list = await others();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].quantity, 3);
+    const mv = await query('SELECT id FROM stock_movements WHERE product_id = $1', [productId]);
+    assert.equal(mv.length, 1);
+  });
+
+  it('a correction updates the same product; the same name is a separate item', async () => {
+    const r = await put([bowl({ product_id: productId, quantity: 2, weight: '90' }), bowl({ quantity: 1 })]);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    const list = await others();
+    assert.equal(list.length, 2);
+    const p = list.find((x) => x.id === productId)!;
+    assert.deepEqual([p.quantity, p.weight, p.exchange.netWeight, p.exchange.value], [2, '45.000', '86.000', '6880.00']);
+    const [net] = await query<{ q: number; w: string }>(
+      `SELECT sum(CASE WHEN movement_type = 'inward' THEN quantity ELSE -quantity END)::int AS q,
+              sum(CASE WHEN movement_type = 'inward' THEN weight ELSE -weight END)::text AS w FROM stock_movements WHERE product_id = $1`,
+      [productId],
+    );
+    assert.deepEqual({ ...net }, { q: 2, w: '90.000' });
+  });
+
+  it('can be sold from stock, and then cannot be taken off its bill', async () => {
+    const sale = await api('POST', '/invoices/retail', {
+      customer_id: customerId, items: [{ product_id: productId, category: 'Others', metal: 'silver', weight: '45', quantity: 1 }], payments: [],
+    });
+    assert.equal(sale.status, 201, JSON.stringify(sale.body));
+    assert.equal((await api('GET', `/external-purchases?invoice_id=${sale.body.data.id}`)).body.total, 0); // own stock, not an outside purchase
+    assert.equal((await put([])).body.error.code, 'exchange_item_sold');
+    assert.equal((await others()).find((x) => x.id === productId)!.quantity, 1);
+  });
+
+  it('an unsold item removed from the bill leaves stock and the list', async () => {
+    const extra = (await others()).find((x) => x.id !== productId)!;
+    const r = await put([bowl({ product_id: productId, quantity: 2, weight: '90' })]);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual((await others()).map((x) => x.id), [productId]);
+    assert.ok(!(await api('GET', '/products')).body.data.some((x: Json) => x.id === extra.id));
+    assert.equal((await query<{ quantity: number }>('SELECT quantity FROM products WHERE id = $1', [extra.id]))[0].quantity, 0);
+  });
+
+  it('the Others category is never given or removed by hand', async () => {
+    assert.equal((await api('POST', '/products', { product_name: 'X', category: 'Others', weight: '1' })).status, 400);
+    assert.equal((await api('PATCH', `/products/${productId}`, { category: 'Ring' })).body.error.code, 'others_category_locked');
+    assert.equal((await api('PATCH', `/products/${productId}`, { category: 'Others', description: 'Polished' })).status, 200);
+  });
+});
+
+describe('Barcodes: every product has one, and a scan takes one piece out of stock', () => {
+  let ring: Json;
+  const scan = (barcode: unknown, token = adminToken) => api('POST', '/scan', { barcode }, token);
+  const stockOf = async (id: number) => (await api('GET', `/products/${id}`)).body.data.quantity as number;
+  const scans = (id: number) =>
+    query<Json>("SELECT barcode, movement_type, quantity, weight, created_by, movement_date FROM stock_movements WHERE product_id = $1 AND reference_type = 'scan' ORDER BY id", [id]);
+
+  before(async () => {
+    const r = await api('POST', '/stock/inward', {
+      product_name: 'Barcode Ring', category: 'Ring', metal: 'silver', weight: '5', quantity: 3, purchase_price: '400',
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    ring = r.body.data.product;
+  });
+
+  it('is given when a product is created, is unique, and finds its product', async () => {
+    const other = (await api('POST', '/products', { product_name: 'Barcode Chain', category: 'Chain', metal: 'silver', weight: '10' })).body.data;
+    assert.match(ring.barcode, /^SMJ\d{8}$/);
+    assert.match(other.barcode, /^SMJ\d{8}$/);
+    assert.notEqual(ring.barcode, other.barcode);
+    const [n] = await query<Json>('SELECT count(*)::int AS all, count(DISTINCT barcode)::int AS codes FROM products');
+    assert.equal(n.all, n.codes);
+    assert.deepEqual((await api('GET', `/products?barcode=${ring.barcode}`)).body.data.map((p: Json) => p.id), [ring.id]);
+    assert.deepEqual((await api('GET', `/products?search=${ring.barcode.toLowerCase()}`)).body.data.map((p: Json) => p.id), [ring.id]);
+  });
+
+  it('the migration numbers products that already existed', async () => {
+    const { PGlite } = await import('@electric-sql/pglite');
+    const dir = path.resolve(import.meta.dirname, '../migrations');
+    const old = new PGlite();
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
+    for (const f of files.filter((x) => x < '0016')) await old.exec(fs.readFileSync(path.join(dir, f), 'utf8'));
+    await old.exec("INSERT INTO products (product_name, category) VALUES ('Old A', 'Ring'), ('Old B', 'Ring'), ('Old C', 'Chain')");
+    await old.exec(fs.readFileSync(path.join(dir, files.find((x) => x.startsWith('0016'))!), 'utf8'));
+    await old.exec("INSERT INTO products (product_name, category) VALUES ('New D', 'Ring')");
+    const { rows } = await old.query<Json>('SELECT barcode FROM products ORDER BY id');
+    await old.close();
+    assert.deepEqual(rows.map((r) => r.barcode), ['SMJ00000001', 'SMJ00000002', 'SMJ00000003', 'SMJ00000004']);
+  });
+
+  it('takes one piece off and logs the code, product, quantity, time and user', async () => {
+    const r = await scan(` ${ring.barcode.toLowerCase()} `, staffToken);
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    assert.deepEqual([r.body.data.product.productName, r.body.data.product.quantity], ['Barcode Ring', 2]);
+    const log = await scans(ring.id);
+    const me = (await api('GET', '/auth/me', undefined, staffToken)).body;
+    assert.equal(log.length, 1);
+    assert.deepEqual([log[0].barcode, log[0].movement_type, log[0].quantity, log[0].weight], [ring.barcode, 'sold', 1, '5.000']);
+    assert.equal(log[0].created_by, (me.data ?? me.user ?? me).id);
+    assert.ok(log[0].movement_date);
+  });
+
+  it('a double scan takes two pieces; then it is out of stock and nothing more is logged', async () => {
+    assert.equal((await scan(ring.barcode)).body.data.product.quantity, 1);
+    assert.equal((await scan(ring.barcode)).body.data.product.quantity, 0);
+    const r = await scan(ring.barcode);
+    assert.equal(r.status, 409);
+    assert.equal(r.body.error.code, 'out_of_stock');
+    assert.equal(r.body.error.details.productName, 'Barcode Ring');
+    assert.equal(await stockOf(ring.id), 0);
+    assert.equal((await scans(ring.id)).length, 3);
+  });
+
+  it('scans at the same moment cannot both take the last piece', async () => {
+    await api('POST', '/stock/inward', { product_id: ring.id, weight: '5', quantity: 1, purchase_price: '400' });
+    const codes = (await Promise.all([1, 2, 3, 4].map(() => scan(ring.barcode)))).map((r) => r.status).sort();
+    assert.deepEqual(codes, [201, 409, 409, 409]);
+    assert.equal(await stockOf(ring.id), 0);
+  });
+
+  it('refuses an unknown code, a malformed one, a product sold by weight, and no login', async () => {
+    const unknown = await scan('SMJ99999999');
+    assert.deepEqual([unknown.status, unknown.body.error.code], [404, 'unknown_barcode']);
+    for (const bad of ['', 'x', "SMJ' OR 1=1", undefined, 'A'.repeat(21)]) assert.equal((await scan(bad)).body.error.code, 'validation_error');
+    const grams = (await api('POST', '/stock/inward', {
+      product_name: 'Barcode Wire', category: 'Chain', metal: 'silver', weight: '50', quantity: 1, purchase_price: '90', stock_unit: 'gram',
+    })).body.data.product;
+    assert.equal((await scan(grams.barcode)).body.error.code, 'scan_sold_by_weight');
+    assert.equal((await api('GET', `/products/${grams.id}`)).body.data.stockWeight, '50.000');
+    assert.equal((await scan(ring.barcode, '')).status, 401);
+  });
+});
+
+describe('Piece barcodes: every piece in stock has its own code', () => {
+  let anklet: Json;
+  let customerId = 0;
+  const pieces = async (id: number, status = 'in_stock') =>
+    (await api('GET', `/products/${id}/pieces?status=${status}`)).body.data as Json[];
+  const codes = (rows: Json[]) => rows.map((r) => r.barcode as string);
+
+  before(async () => {
+    const r = await api('POST', '/stock/inward', {
+      product_name: 'Piece Anklet', category: 'Anklet', metal: 'silver', weight: '20', quantity: 5, purchase_price: '4000',
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    anklet = r.body.data.product;
+    customerId = (await api('POST', '/customers', { name: 'Piece Buyer', mobile_number: '9000000777' })).body.data.id;
+  });
+
+  it('stock inward gives each new piece a unique code; more stock adds more codes', async () => {
+    const first = await pieces(anklet.id);
+    assert.equal(first.length, 5);
+    for (const c of codes(first)) assert.match(c, /^SMJP\d{8}$/);
+    assert.equal(new Set(codes(first)).size, 5);
+    await api('POST', '/stock/inward', { product_id: anklet.id, weight: '20', quantity: 3, purchase_price: '4000' });
+    const after = await pieces(anklet.id);
+    assert.equal(after.length, 8);
+    assert.deepEqual(codes(after).slice(0, 5), codes(first)); // old labels stay valid
+    const [n] = await query<Json>('SELECT count(*)::int AS all, count(DISTINCT barcode)::int AS codes FROM product_pieces');
+    assert.equal(n.all, n.codes);
+  });
+
+  it('a piece label finds its product and says which piece it is', async () => {
+    const [p] = await pieces(anklet.id);
+    const r = await api('GET', `/products?barcode=${p.barcode}`);
+    assert.deepEqual(r.body.data.map((x: Json) => x.id), [anklet.id]);
+    assert.deepEqual(r.body.data[0].scannedPiece, { barcode: p.barcode, status: 'in_stock' });
+    assert.deepEqual((await api('GET', `/products?search=${p.barcode.toLowerCase()}`)).body.data.map((x: Json) => x.id), [anklet.id]);
+  });
+
+  it('scanning a piece label takes out that exact piece, once', async () => {
+    const [, second] = await pieces(anklet.id);
+    const r = await api('POST', '/scan', { barcode: second.barcode });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+    assert.equal(r.body.data.product.quantity, 7);
+    const left = codes(await pieces(anklet.id));
+    assert.equal(left.length, 7);
+    assert.ok(!left.includes(second.barcode));
+    const again = await api('POST', '/scan', { barcode: second.barcode });
+    assert.deepEqual([again.status, again.body.error.code], [409, 'piece_not_in_stock']);
+  });
+
+  it('a bill takes the scanned pieces; editing the bill keeps the same pieces out', async () => {
+    const before = await pieces(anklet.id);
+    const picked = [before[0].barcode, before[3].barcode];
+    const line = { product_id: anklet.id, category: 'Anklet', metal: 'silver', weight: '20', quantity: 2, piece_barcodes: picked };
+    const bill = await api('POST', '/invoices/retail', { customer_id: customerId, items: [line] });
+    assert.equal(bill.status, 201, JSON.stringify(bill.body));
+    let left = codes(await pieces(anklet.id));
+    assert.equal(left.length, 5);
+    assert.ok(picked.every((c) => !left.includes(c)));
+
+    // Edited without naming pieces: the same two pieces stay sold.
+    const { piece_barcodes: _drop, ...plain } = line;
+    const edit = await api('PUT', `/invoices/${bill.body.data.id}`, { items: [{ ...plain, making_charges: '10' }] });
+    assert.equal(edit.status, 200, JSON.stringify(edit.body));
+    left = codes(await pieces(anklet.id));
+    assert.equal(left.length, 5);
+    assert.ok(picked.every((c) => !left.includes(c)));
+
+    // A sold piece can't be billed again, and nothing changes.
+    const twice = await api('POST', '/invoices/retail', { customer_id: customerId, items: [{ ...line, quantity: 1, piece_barcodes: [picked[0]] }] });
+    assert.deepEqual([twice.status, twice.body.error.code], [409, 'piece_not_in_stock']);
+    const tooMany = await api('POST', '/invoices/retail', { customer_id: customerId, items: [{ ...line, quantity: 1, piece_barcodes: left.slice(0, 2) }] });
+    assert.deepEqual([tooMany.status, tooMany.body.error.code], [400, 'too_many_pieces']);
+    assert.equal(codes(await pieces(anklet.id)).length, 5);
+  });
+
+  it('pieces in stock always match the quantity', async () => {
+    const [p] = await query<Json>('SELECT quantity FROM products WHERE id = $1', [anklet.id]);
+    assert.equal((await pieces(anklet.id)).length, p.quantity);
+    const [bad] = await query<Json>(`
+      SELECT count(*)::int AS n FROM products p
+       WHERE p.stock_unit = 'piece'
+         AND p.quantity <> (SELECT count(*) FROM product_pieces pp WHERE pp.product_id = p.id AND pp.status = 'in_stock')`);
+    assert.equal(bad.n, 0);
+  });
+
+  it('full cycle: add, stock in, scan out, new stock gets new codes, then a used product cannot be deleted', async () => {
+    const created = await api('POST', '/products', { product_name: 'Cycle Chain', category: 'Chain', metal: 'silver', weight: '8' });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const id = created.body.data.id;
+    assert.equal((await pieces(id)).length, 0); // no stock yet, no piece codes
+    await api('POST', '/stock/inward', { product_id: id, weight: '8', quantity: 4, purchase_price: '1500' });
+    const first = codes(await pieces(id));
+    assert.equal(first.length, 4);
+
+    // Each scan takes one exact piece out of stock in the database.
+    for (const code of first.slice(0, 2)) assert.equal((await api('POST', '/scan', { barcode: code }, staffToken)).status, 201);
+    const [row] = await query<Json>('SELECT quantity FROM products WHERE id = $1', [id]);
+    assert.equal(row.quantity, 2);
+    assert.deepEqual(codes(await pieces(id)), first.slice(2));
+    assert.deepEqual(codes(await pieces(id, 'out')), first.slice(0, 2));
+
+    // New stock: new codes, never a reused one.
+    await api('POST', '/stock/inward', { product_id: id, weight: '8', quantity: 2, purchase_price: '1500' });
+    const now = codes(await pieces(id));
+    assert.equal(now.length, 4);
+    assert.ok(now.slice(2).every((c) => !first.includes(c)));
+
+    const del = await api('DELETE', `/products/${id}`);
+    assert.deepEqual([del.status, del.body.error.code], [409, 'product_in_use']);
+    assert.equal((await query('SELECT id FROM products WHERE id = $1', [id])).length, 1);
+  });
+
+  it('admin deletes a product added by mistake: it is gone from the database with its stock and codes', async () => {
+    const p = (await api('POST', '/stock/inward', { product_name: 'Mistake Ring', category: 'Ring', metal: 'silver', weight: '3', quantity: 3, purchase_price: '300' })).body.data.product;
+    assert.equal((await pieces(p.id)).length, 3);
+    assert.equal((await api('DELETE', `/products/${p.id}`, undefined, staffToken)).status, 403);
+    const del = await api('DELETE', `/products/${p.id}`);
+    assert.equal(del.status, 200, JSON.stringify(del.body));
+    assert.equal((await query('SELECT id FROM products WHERE id = $1', [p.id])).length, 0);
+    assert.equal((await query('SELECT id FROM product_pieces WHERE product_id = $1', [p.id])).length, 0);
+    assert.equal((await query('SELECT id FROM stock_movements WHERE product_id = $1', [p.id])).length, 0);
+    assert.equal((await api('GET', `/products/${p.id}`)).status, 404);
+    assert.equal((await api('DELETE', `/products/${p.id}`)).status, 404);
+  });
+
+  it('the migration numbers the pieces already in stock', async () => {
+    const { PGlite } = await import('@electric-sql/pglite');
+    const dir = path.resolve(import.meta.dirname, '../migrations');
+    const old = new PGlite();
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
+    for (const f of files.filter((x) => x < '0017')) await old.exec(fs.readFileSync(path.join(dir, f), 'utf8'));
+    await old.exec("INSERT INTO products (product_name, category, quantity) VALUES ('Old A', 'Ring', 2), ('Old B', 'Ring', 0), ('Old C', 'Chain', 1)");
+    await old.exec(fs.readFileSync(path.join(dir, files.find((x) => x.startsWith('0017'))!), 'utf8'));
+    await old.exec("UPDATE products SET quantity = 2 WHERE product_name = 'Old C'");
+    const { rows } = await old.query<Json>('SELECT p.product_name, pp.barcode FROM product_pieces pp JOIN products p ON p.id = pp.product_id ORDER BY pp.id');
+    await old.close();
+    assert.deepEqual(
+      rows.map((r) => `${r.product_name} ${r.barcode}`),
+      ['Old A SMJP00000001', 'Old A SMJP00000002', 'Old C SMJP00000003', 'Old C SMJP00000004'],
+    );
   });
 });

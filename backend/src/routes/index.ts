@@ -16,6 +16,9 @@ import * as invoicesCtl from '../controllers/invoiceController.js';
 import * as reports from '../controllers/reportController.js';
 import * as settings from '../controllers/settingsController.js';
 import * as silver from '../controllers/silverController.js';
+import * as external from '../controllers/externalPurchaseController.js';
+import * as scanCtl from '../controllers/scanController.js';
+import * as purchases from '../controllers/purchaseController.js';
 
 export function buildRouter({ loginRateLimit = true } = {}) {
   const r = Router();
@@ -68,8 +71,13 @@ export function buildRouter({ loginRateLimit = true } = {}) {
 
   r.get('/products', productsCtl.listProducts);
   r.get('/products/:id', productsCtl.getProduct);
+  r.get('/products/:id/pieces', productsCtl.listPieces);
   r.post('/products', requireAdmin, productsCtl.createProduct);
   r.patch('/products/:id', requireAdmin, productsCtl.updateProduct);
+  r.delete('/products/:id', requireAdmin, productsCtl.deleteProduct);
+
+  // Barcode scan: one piece out of stock
+  r.post('/scan', scanCtl.scan);
 
   r.get('/stock/summary', stock.stockSummary);
   r.get('/stock/movements', stock.listMovements);
@@ -105,6 +113,17 @@ export function buildRouter({ loginRateLimit = true } = {}) {
   r.post('/invoices/wholesale', invoicesCtl.createWholesaleInvoice);
   r.post('/invoices/:id/payments', invoicesCtl.recordPayment);
   r.put('/invoices/:id', requireAdmin, invoicesCtl.editInvoice);
+
+  // Purchase bills (silver bought from a supplier, settled in pure silver)
+  r.get('/purchases', purchases.listPurchases);
+  r.get('/purchases/summary', purchases.purchaseSummary);
+  r.get('/purchases/:id', purchases.getPurchase);
+  r.post('/purchases', purchases.createPurchase);
+
+  // Products bought from other shops for retail customers (internal tracking)
+  r.get('/external-purchases', external.listExternalPurchases);
+  r.get('/external-purchases/:id', external.getExternalPurchase);
+  r.patch('/external-purchases/:id', external.updateExternalPurchase);
 
   r.get('/reports/:report', reports.runReport);
 

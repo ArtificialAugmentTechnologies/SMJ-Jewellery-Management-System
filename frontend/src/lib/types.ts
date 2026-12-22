@@ -1,6 +1,6 @@
 export type Role = 'admin' | 'staff';
 /** Bullion = raw silver kept and traded by weight. */
-export type Category = 'Tumbler' | 'Chain' | 'Anklet' | 'Ring' | 'Bullion';
+export type Category = 'Tumbler' | 'Chain' | 'Anklet' | 'Ring' | 'Bullion' | 'Others';
 export type Metal = 'gold' | 'silver';
 export type PartyType = 'party' | 'shopkeeper' | 'line_member';
 export type PaymentStatus = 'paid' | 'partial' | 'unpaid';
@@ -27,6 +27,10 @@ export interface ExchangeItem {
   touch: string;
   rate: string;
   amount: string;
+  /** Category Others: pieces received (the weights are for all of them together). */
+  quantity?: number;
+  /** Category Others: purity as marked or stated (925, 22K); the value uses the touch. */
+  purity?: string | null;
 }
 export type StockUnit = 'piece' | 'gram';
 export const STOCK_UNITS: StockUnit[] = ['piece', 'gram'];
@@ -35,6 +39,11 @@ export const byWeight = (p: { stockUnit?: StockUnit } | null | undefined) => p?.
 export type MovementType = 'inward' | 'outward' | 'sold' | 'returned';
 
 export const CATEGORIES: Category[] = ['Tumbler', 'Chain', 'Anklet', 'Ring', 'Bullion'];
+/**
+ * Products from outside the shop's catalogue: bought from another shop for a retail customer, or received
+ * in an old item exchange. Not in CATEGORIES, so it is offered only where it applies.
+ */
+export const OTHERS = 'Others' as const;
 export const METALS: Metal[] = ['silver', 'gold'];
 export const PARTY_TYPES: PartyType[] = ['party', 'shopkeeper', 'line_member'];
 export const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'upi', 'card', 'bank_transfer', 'cheque', 'other'];
@@ -94,6 +103,17 @@ export interface CustomerDetail extends Customer {
   }[];
 }
 
+export type PieceStatus = 'in_stock' | 'out';
+
+/** One piece of a product counted in pieces, with its own barcode. */
+export interface ProductPiece {
+  id: number;
+  barcode: string;
+  status: PieceStatus;
+  createdAt: string;
+  outAt: string | null;
+}
+
 export interface Product {
   id: number;
   productName: string;
@@ -107,8 +127,65 @@ export interface Product {
   /** 'piece' = counted in pieces (quantity); 'gram' = sold by weight, stock in grams (stockWeight). */
   stockUnit: StockUnit;
   stockWeight: string;
+  /** One per design, given by the server and never changed. */
+  barcode: string;
+  /** Looked up by a piece's own label (SMJP...): which piece it was. */
+  scannedPiece?: { barcode: string; status: PieceStatus };
   createdAt: string;
   updatedAt: string;
+  /** Category Others: how it was received in an old item exchange (weights are for all pieces together). */
+  exchange?: {
+    invoiceId: number;
+    invoiceNumber: string;
+    pieces: number;
+    grossWeight: string;
+    lessWeight: string;
+    netWeight: string;
+    touch: string;
+    purity: string | null;
+    pureWeight: string;
+    rate: string;
+    value: string;
+    receivedDate: string;
+  } | null;
+}
+
+/** Answer to a barcode scan: the product with the stock left. */
+export interface ScanResult {
+  product: Pick<Product, 'id' | 'productName' | 'barcode' | 'category' | 'metal' | 'weight' | 'quantity'>;
+  movementId: number;
+  scannedAt: string;
+}
+
+export type ExternalStatus = 'pending' | 'purchased' | 'delivered' | 'completed';
+export const EXTERNAL_STATUSES: ExternalStatus[] = ['pending', 'purchased', 'delivered', 'completed'];
+
+/** A product bought from another shop for a retail customer (internal tracking of an "Others" bill line). */
+export interface ExternalPurchase {
+  id: number;
+  purchase_number: string;
+  invoice_id: number;
+  invoice_item_id: number | null;
+  invoice_number: string;
+  sale_date: string;
+  customer_name: string | null;
+  customer_name_ta: string | null;
+  customer_name_hi: string | null;
+  customer_mobile: string | null;
+  product_name: string;
+  supplier_name: string;
+  metal: Metal;
+  /** Per piece, grams. */
+  weight: string;
+  quantity: number;
+  total_weight: string;
+  purchase_date: string | null;
+  status: ExternalStatus;
+  notes: string | null;
+  created_at: string;
+  /** Only on a single record. */
+  sale_amount?: string | null;
+  created_by_name?: string | null;
 }
 
 export interface Party {
@@ -147,6 +224,8 @@ export interface InvoiceItem {
   /** Silver bills: purity % of the line and its pure weight (grams). */
   touch?: string | null;
   pureWeight?: string | null;
+  /** "Others" line: its external purchase record (the supplier itself is never sent with a bill). */
+  externalPurchaseId?: number | null;
 }
 
 export interface Invoice {
@@ -174,6 +253,10 @@ export interface Invoice {
   exchangeAmount?: string;
   /** Silver bill (shopkeeper / line member): its own pure-silver balance, in grams. */
   silverBill?: { original_pure: string; taken_pure?: string; pure_credit: string; pure_outstanding: string; amount_outstanding?: string } | null;
+  /** Party silver account before this bill and after it (positive = the party has to give). */
+  partyBalance?: { old_pure: string; old_amount: string; closing_pure: string; closing_amount: string } | null;
+  /** Child bill: the id of its parent silver bill (null on a parent / ordinary bill). */
+  parentInvoiceId?: number | null;
   /** Child bill: its parent silver bill. Parent bill: its child bills. */
   parentInvoice?: { id: number; invoiceNumber: string; invoiceDate: string } | null;
   childInvoices?: { id: number; invoiceNumber: string; invoiceDate: string }[];
@@ -426,9 +509,28 @@ export interface SilverReturnRow {
   silver_rate: string | null;
   pieces: number | null;
   notes: string | null;
+  /** Product returns: the product brought back. */
+  product_name?: string | null;
 }
 
 /** Both balances of a parent bill and its child bills, and how they are made up. */
+/** A product (by the piece) billed on a silver bill group and how many pieces can still come back. */
+export interface ReturnableProduct {
+  product_id: number;
+  product_name: string;
+  category: Category;
+  billed_qty: number;
+  returned_qty: number;
+  remaining_qty: number;
+  weight_per_piece: string;
+  touch: string;
+  /** Rs per gram the pieces were billed at. */
+  rate: string;
+  remaining_gross: string;
+  remaining_pure: string;
+  remaining_amount: string;
+}
+
 export interface BillGroupSummary extends BillSummary {
   root_id: number;
   original_amount: string;
@@ -455,3 +557,41 @@ export interface ChildBillRow {
   cash: string;
   returned_gross: string;
 }
+
+/** Purchase bill: silver bought from a supplier, settled in pure silver. */
+export interface PurchaseLine {
+  id: number;
+  line_type: 'item' | 'metal' | 'cash';
+  item_name: string;
+  weight: string | null;
+  touch: string | null;
+  amount: string | null;
+  pure_weight: string;
+}
+
+export interface Purchase {
+  id: number;
+  purchase_number: string;
+  supplier_name: string;
+  supplier_mobile: string | null;
+  purchase_date: string;
+  silver_rate: string;
+  total_weight: string;
+  pure_in: string;
+  pure_out: string;
+  /** pure 1 - pure 2: positive = the shop has to give, negative = the supplier has to give. */
+  balance_pure: string;
+  /** Balance pure x rate + GST. */
+  balance_amount: string;
+  gst_type: GstType;
+  gst_rate: string;
+  gst_amount: string;
+  /** Shop's GSTIN and the supplier's, when printed on the bill. */
+  seller_gstin: string | null;
+  supplier_gstin: string | null;
+  notes: string | null;
+  created_by_name?: string | null;
+  lines: PurchaseLine[];
+}
+
+export type PurchaseRow = Omit<Purchase, 'lines' | 'notes' | 'gst_type' | 'gst_rate' | 'seller_gstin' | 'supplier_gstin'>;

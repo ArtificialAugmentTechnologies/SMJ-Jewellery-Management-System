@@ -41,7 +41,7 @@ export default function RetailPage() {
 
   return (
     <div>
-      <PageHeader title={t('retail.title')} subtitle={t('retail.subtitle')} />
+      <PageHeader title={t('retail.title')} />
       {customer && confirmed ? (
         <BillingFlow
           key={billKey}

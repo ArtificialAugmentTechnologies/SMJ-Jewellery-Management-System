@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowDownLeft, ArrowUpRight, Coins, Printer, Scale } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, Coins, Printer, Scale, Undo2 } from 'lucide-react';
 import { useI18n } from '../../i18n';
 import { useAuth, useToast } from '../../context/AppProviders';
 import { api } from '../../lib/api';
@@ -44,6 +44,10 @@ export function SilverAccount({ partyId, onChanged }: { partyId: number; onChang
   );
   const s = data?.summary;
   const outstanding = num(s?.pure_outstanding);
+  // Product returns go against the bill the pieces were billed on (a child bill on it).
+  const [pickBill, setPickBill] = useState(false);
+  const openBills = (bills ?? []).filter((b) => num(b.pure_outstanding) > 0);
+  const returnOn = (billId: number) => navigate(`/wholesale/bills/${billId}/child?return=product`);
 
   return (
     <div className="space-y-5">
@@ -100,6 +104,15 @@ export function SilverAccount({ partyId, onChanged }: { partyId: number; onChang
               <Button size="sm" icon={ArrowDownLeft} onClick={() => setAdding('return')} disabled={outstanding <= 0}>
                 {t('silver.add_return')}
               </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                icon={Undo2}
+                disabled={openBills.length === 0}
+                onClick={() => (openBills.length === 1 ? returnOn(openBills[0].id) : setPickBill(true))}
+              >
+                {t('childBill.returnProducts')}
+              </Button>
             </div>
           }
         />
@@ -119,6 +132,29 @@ export function SilverAccount({ partyId, onChanged }: { partyId: number; onChang
         <SilverLedgerTable entries={(data?.entries ?? []).filter((e) => KINDS[kind].includes(e.entry_type))} loading={loading && !data} showBill showAmount />
         {kind !== 'all' && <p className="mt-2 text-xs text-muted">{t('silver.filterNote')}</p>}
       </Card>
+
+      <Modal open={pickBill} onClose={() => setPickBill(false)} title={t('childBill.returnPickBill')}>
+        <p className="mb-3 text-sm text-muted">{t('childBill.returnPickBillHint')}</p>
+        <div className="space-y-2">
+          {openBills.map((b) => (
+            <button
+              key={b.id}
+              type="button"
+              onClick={() => returnOn(b.id)}
+              className="flex w-full items-center justify-between gap-3 rounded-xl border border-line px-4 py-3 text-left hover:border-gold-400 hover:bg-gold-50 dark:hover:bg-gold-900/20"
+            >
+              <span>
+                <span className="block font-medium text-ink">{b.invoice_number}</span>
+                <span className="text-xs text-muted">{formatDateTime(b.invoice_date)}</span>
+              </span>
+              <span className="tabular text-right text-sm text-ink">
+                {formatGrams(b.pure_outstanding)}
+                <span className="block text-xs text-muted">{formatMoney(b.amount_outstanding)}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </Modal>
 
       <SilverEntryModal
         endpoint={`/wholesale/parties/${partyId}/silver`}

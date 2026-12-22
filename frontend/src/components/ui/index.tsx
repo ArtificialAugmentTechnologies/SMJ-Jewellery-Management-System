@@ -334,8 +334,9 @@ export function StatCard({
       to={to}
       className="group animate-fade-in flex flex-col rounded-2xl border border-line bg-surface p-4 shadow-sm shadow-gold-900/[0.03] transition hover:-translate-y-0.5 hover:border-gold-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-400/60 dark:hover:border-gold-700 sm:p-5"
     >
-      {body}
-      <span className="mt-4 inline-flex items-center gap-1 self-start rounded-lg bg-surface-2 px-3 py-1.5 text-xs font-medium text-gold-700 transition group-hover:bg-gold-50 dark:text-gold-300 dark:group-hover:bg-gold-900/40">
+      <div className="mb-4">{body}</div>
+      {/* Pinned to the bottom, so the buttons of a row of cards line up. */}
+      <span className="mt-auto inline-flex items-center gap-1 self-start rounded-lg bg-surface-2 px-3 py-1.5 text-xs font-medium text-gold-700 transition group-hover:bg-gold-50 dark:text-gold-300 dark:group-hover:bg-gold-900/40">
         {action} <ArrowRight className="h-3.5 w-3.5 transition group-hover:translate-x-0.5" />
       </span>
     </Link>

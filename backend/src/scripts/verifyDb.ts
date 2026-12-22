@@ -1,5 +1,5 @@
 /**
- * Verifies the connected database: all 14 tables, their foreign keys,
+ * Verifies the connected database: all 19 tables, their foreign keys,
  * key constraints, and a rolled-back write test.
  *
  *   npm run db:verify
@@ -10,11 +10,16 @@ import { closeDb, initDb } from '../config/db.js';
 
 export const EXPECTED_TABLES = [
   'customers',
+  'external_purchases',
   'gold_rates',
   'invoice_items',
   'invoices',
   'payments',
+  'product_exchange_details',
+  'product_pieces',
   'products',
+  'purchase_lines',
+  'purchases',
   'silver_ledger',
   'stock_movements',
   'store_settings',
@@ -45,6 +50,13 @@ const REQUIRED_FKS = [
   'wholesale_distribution_items.product_id->products',
   'payments.invoice_id->invoices', // one invoice : many payments
   'payments.received_by->users',
+  'purchase_lines.purchase_id->purchases', // one purchase : many lines
+  'purchases.created_by->users',
+  'external_purchases.invoice_id->invoices', // one bill : many outside purchases
+  'external_purchases.invoice_item_id->invoice_items',
+  'product_exchange_details.product_id->products',
+  'product_exchange_details.invoice_id->invoices',
+  'product_pieces.product_id->products', // one product : many pieces, each with its own barcode
 ];
 
 export async function verifyDb(log = console.log) {

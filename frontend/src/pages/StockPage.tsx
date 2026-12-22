@@ -51,7 +51,7 @@ export default function StockPage() {
 
   return (
     <div>
-      <PageHeader title={t('stock.title')} subtitle={t('stock.subtitle')} />
+      <PageHeader title={t('stock.title')} />
       {s && (
         <section className={`mb-6 grid grid-cols-2 gap-3 md:grid-cols-3 ${retail ? '' : 'xl:grid-cols-6'}`}>
           <StatCard label={t('stock.totalIn')} value={formatInt(s.total_in)} sub={formatWeight(s.total_in_weight)} icon={PackagePlus} tone="green" to="/stock?tab=history&type=inward" action={t('dashboard.viewAll')} />
