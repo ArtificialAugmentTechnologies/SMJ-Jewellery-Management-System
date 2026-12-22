@@ -247,7 +247,7 @@ export function Textarea({ label, hint, error, wrapClassName, className, id, req
 
 export function Card({ children, className, padded = true }: { children: ReactNode; className?: string; padded?: boolean }) {
   return (
-    <div className={cx('min-w-0 rounded-2xl border border-line bg-surface shadow-sm shadow-gold-900/[0.03]', padded && 'p-4 sm:p-5', className)}>
+    <div className={cx('min-w-0 rounded-2xl border border-line bg-surface shadow-sm shadow-gold-900/3', padded && 'p-4 sm:p-5', className)}>
       {children}
     </div>
   );
@@ -332,7 +332,7 @@ export function StatCard({
   return (
     <Link
       to={to}
-      className="group animate-fade-in flex flex-col rounded-2xl border border-line bg-surface p-4 shadow-sm shadow-gold-900/[0.03] transition hover:-translate-y-0.5 hover:border-gold-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-400/60 dark:hover:border-gold-700 sm:p-5"
+      className="group animate-fade-in flex flex-col rounded-2xl border border-line bg-surface p-4 shadow-sm shadow-gold-900/3 transition hover:-translate-y-0.5 hover:border-gold-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-400/60 dark:hover:border-gold-700 sm:p-5"
     >
       <div className="mb-4">{body}</div>
       {/* Pinned to the bottom, so the buttons of a row of cards line up. */}

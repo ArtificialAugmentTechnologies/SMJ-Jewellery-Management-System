@@ -1072,7 +1072,7 @@ export default function BillingFlow({
         {t('retail.livePreview')}
       </p>
       {/* Scaled slightly on wide screens so the whole invoice fits beside the form. */}
-      <div className="xl:[zoom:0.72] 2xl:[zoom:0.85]">
+      <div className="xl:zoom-[0.72] 2xl:zoom-[0.85]">
         <InvoiceView invoice={draftInvoice} draft />
       </div>
     </div>
