@@ -169,7 +169,7 @@ export default function DashboardPage() {
           <StatCard
             label={t('dashboard.gstBills')}
             value={formatInt(num(d.gst_count))}
-            sub={`${t('dashboard.gstCollected', { amount: formatMoney(d.gst_amount) })} · ${formatMoney(d.gst_sales)}`}
+            sub={t('dashboard.gstCollected', { amount: formatMoney(d.gst_amount) })}
             icon={BadgePercent}
             tone="green"
             to="/billing?gst=yes"
