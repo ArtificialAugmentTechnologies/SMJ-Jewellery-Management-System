@@ -1,12 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { ArrowLeft, CheckCircle2, ClipboardCheck } from 'lucide-react';
+import { CheckCircle2, ClipboardCheck } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useToast } from '../context/AppProviders';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { formatDateTime, num, toDateTimeInput } from '../lib/format';
 import type { Distribution } from '../lib/types';
+import { formatGrams } from '../lib/silver';
 import { Alert, Button, Card, CardHeader, DataTable, InfoRow, Input, PageHeader, PageLoader, Textarea } from '../components/ui';
 import { DistributionBadge, MovementBadge } from '../components/badges';
 
@@ -76,9 +77,6 @@ export default function DistributionDetailPage() {
 
   return (
     <div>
-      <Link to="/wholesale?tab=distributions" className="no-print mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {t('wholesale.distributions')}
-      </Link>
       <PageHeader title={t('distribution.title', { id: d.id })} subtitle={d.purpose ?? undefined} actions={<DistributionBadge status={d.status} />} />
 
       <div className="mb-5 grid gap-5 lg:grid-cols-3">
@@ -131,10 +129,28 @@ export default function DistributionDetailPage() {
                   <div>
                     <p className="font-medium">{r.productName}</p>
                     <p className="text-xs text-muted">
-                      {t(`categories.${r.category}`)} · {num(r.weight).toFixed(3)} g
+                      {t(`categories.${r.category}`)} · {num(r.weight).toFixed(3)} g ({t('silver.physical')})
                     </p>
                   </div>
                 ),
+              },
+              {
+                key: 'pw',
+                header: t('silver.pureWeight'),
+                align: 'right',
+                hideSm: true,
+                // Gross (pieces x weight per piece) x touch / 100.
+                render: (r) =>
+                  r.touch ? (
+                    <div className="tabular">
+                      <p>{formatGrams(r.pureWeight)}</p>
+                      <p className="text-xs text-muted">
+                        {formatGrams(r.weight)} × {Number(r.touch)}%
+                      </p>
+                    </div>
+                  ) : (
+                    '—'
+                  ),
               },
               { key: 'i', header: t('distribution.itemsTaken'), align: 'right', render: (r) => r.quantityIssued },
               { key: 's', header: t('distribution.itemsSold'), align: 'right', render: (r) => r.quantitySold },

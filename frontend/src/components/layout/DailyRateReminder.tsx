@@ -4,7 +4,7 @@ import { useI18n } from '../../i18n';
 import { useAuth, useRate, useToast } from '../../context/AppProviders';
 import { api } from '../../lib/api';
 import { formatDateTime, formatMoney, num } from '../../lib/format';
-import type { GoldRate } from '../../lib/types';
+import { goldRateText, type GoldRate } from '../../lib/types';
 import { Button, Input, Modal } from '../ui';
 
 /** Rates roll over every day at 07:00 India Standard Time (UTC+05:30, no daylight saving). */
@@ -114,7 +114,7 @@ export function DailyRateReminder() {
     <div className="rounded-xl border border-line bg-surface-2 px-4 py-3 text-sm">
       <p className="text-xs text-muted">{t('reminder.lastRate', { date: formatDateTime(rate.effectiveDate, lang) })}</p>
       <p className="tabular mt-1 font-medium text-ink">
-        {t('rate.silver')} {formatMoney(rate.silverRatePerGram)} · {t('rate.gold')} {formatMoney(rate.goldRatePerGram)}
+        {t('rate.silver')} {formatMoney(rate.silverRatePerGram)} · {t('rate.gold')} {goldRateText(rate, formatMoney)}
       </p>
     </div>
   );

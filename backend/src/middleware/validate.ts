@@ -60,6 +60,8 @@ export const v = {
     .transform((s) => (s === undefined ? undefined : s ? s : null))
     .pipe(z.email('Invalid email address').nullable().optional()),
   optionalText,
+  /** As typed by a scanner: trimmed, upper case. */
+  barcode: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{4,20}$/, 'Not a valid barcode'),
   /** Non-negative decimal given as number or numeric string; returned as a string. */
   decimal: (scale: number, opts: { positive?: boolean; max?: number } = {}) =>
     z

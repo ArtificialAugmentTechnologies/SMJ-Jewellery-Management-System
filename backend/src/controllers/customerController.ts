@@ -1,5 +1,5 @@
 import type { Request, Response } from 'express';
-import { desc, eq, ilike, or, sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { getDb } from '../config/db.js';
 import { parseBody, parseId, parseQuery, v } from '../middleware/validate.js';
@@ -8,45 +8,73 @@ import { conflict, notFound } from '../utils/errors.js';
 
 const createSchema = z.object({
   name: v.name,
+  name_ta: v.optionalText(120),
+  name_hi: v.optionalText(120),
   email: v.optionalEmail,
   mobile_number: v.mobile,
 });
 
 const updateSchema = z.object({
   name: v.name.optional(),
+  name_ta: v.optionalText(120),
+  name_hi: v.optionalText(120),
   email: v.optionalEmail,
   mobile_number: v.mobile.optional(),
 });
 
 const listSchema = z.object({
   search: z.string().trim().max(100).optional(),
+  /** recent = newest customers first (default). */
+  sort: z.enum(['recent', 'name', 'bills', 'purchases', 'last_purchase']).default('recent'),
+  /** with = customers who have at least one bill, without = customers with none. */
+  has_bills: z.enum(['with', 'without']).optional(),
+  /** Customers who bought something in this period (`to` is exclusive). */
+  from: z.coerce.date().optional(),
+  to: z.coerce.date().optional(),
   ...v.pagination,
 });
+
+const ORDER = {
+  recent: sql`c.created_at DESC, c.id DESC`,
+  name: sql`lower(c.name) ASC, c.id ASC`,
+  bills: sql`COALESCE(s.invoice_count, 0) DESC, lower(c.name) ASC`,
+  purchases: sql`COALESCE(s.total_purchases, 0) DESC, lower(c.name) ASC`,
+  last_purchase: sql`s.last_purchase DESC NULLS LAST, lower(c.name) ASC`,
+} as const;
 
 export async function listCustomers(req: Request, res: Response) {
   const q = parseQuery(listSchema, req);
   const db = getDb();
-  const where = q.search
-    ? or(ilike(customers.name, `%${q.search}%`), ilike(customers.mobileNumber, `%${q.search}%`), ilike(customers.email, `%${q.search}%`))
-    : undefined;
-  const rows = await db
-    .select({
-      id: customers.id,
-      name: customers.name,
-      email: customers.email,
-      mobileNumber: customers.mobileNumber,
-      createdAt: customers.createdAt,
-      invoiceCount: sql<number>`(SELECT count(*) FROM invoices i WHERE i.customer_id = ${customers.id})`.mapWith(Number),
-      totalPurchases: sql<string>`(SELECT COALESCE(sum(grand_total), 0) FROM invoices i WHERE i.customer_id = ${customers.id})`,
-      lastPurchase: sql<string | null>`(SELECT max(invoice_date) FROM invoices i WHERE i.customer_id = ${customers.id})`,
-    })
-    .from(customers)
-    .where(where)
-    .orderBy(desc(customers.createdAt))
-    .limit(q.limit)
-    .offset(q.offset);
-  const [{ total }] = await db.select({ total: sql<number>`count(*)`.mapWith(Number) }).from(customers).where(where);
-  res.json({ data: rows, total });
+  const f = [sql`TRUE`];
+  if (q.search) {
+    const s = '%' + q.search + '%';
+    f.push(sql`(c.name ILIKE ${s} OR c.name_ta ILIKE ${s} OR c.name_hi ILIKE ${s} OR c.mobile_number ILIKE ${s} OR c.email ILIKE ${s})`);
+  }
+  if (q.has_bills === 'with') f.push(sql`EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)`);
+  if (q.has_bills === 'without') f.push(sql`NOT EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id)`);
+  if (q.from || q.to) {
+    f.push(sql`EXISTS (SELECT 1 FROM invoices i WHERE i.customer_id = c.id
+                ${q.from ? sql`AND i.invoice_date >= ${q.from.toISOString()}` : sql``}
+                ${q.to ? sql`AND i.invoice_date < ${q.to.toISOString()}` : sql``})`);
+  }
+  const where = sql.join(f, sql` AND `);
+  // Totals per customer are computed once in a grouped join (each figure counts that customer's own bills).
+  const rows = await db.execute(sql`
+    SELECT c.id, c.name, c.name_ta AS "nameTa", c.name_hi AS "nameHi", c.email, c.mobile_number AS "mobileNumber", c.created_at AS "createdAt",
+           COALESCE(s.invoice_count, 0)::int AS "invoiceCount",
+           COALESCE(s.total_purchases, 0) AS "totalPurchases",
+           s.last_purchase AS "lastPurchase"
+    FROM customers c
+    LEFT JOIN (
+      SELECT customer_id, count(*) AS invoice_count, sum(grand_total) AS total_purchases, max(invoice_date) AS last_purchase
+      FROM invoices WHERE customer_id IS NOT NULL GROUP BY customer_id
+    ) s ON s.customer_id = c.id
+    WHERE ${where}
+    ORDER BY ${ORDER[q.sort]}
+    LIMIT ${q.limit} OFFSET ${q.offset}
+  `);
+  const totals = await db.execute<{ total: number | string }>(sql`SELECT count(*) AS total FROM customers c WHERE ${where}`);
+  res.json({ data: rows.rows, total: Number(totals.rows[0].total) });
 }
 
 async function customerWithHistory(id: number) {
@@ -102,7 +130,13 @@ export async function createCustomer(req: Request, res: Response) {
   }
   const [row] = await db
     .insert(customers)
-    .values({ name: body.name, email: body.email ?? null, mobileNumber: body.mobile_number })
+    .values({
+      name: body.name,
+      nameTa: body.name_ta || null,
+      nameHi: body.name_hi || null,
+      email: body.email ?? null,
+      mobileNumber: body.mobile_number,
+    })
     .returning();
   res.status(201).json({ data: row });
 }
@@ -114,6 +148,8 @@ export async function updateCustomer(req: Request, res: Response) {
     .update(customers)
     .set({
       ...(body.name !== undefined && { name: body.name }),
+      ...(body.name_ta !== undefined && { nameTa: body.name_ta || null }),
+      ...(body.name_hi !== undefined && { nameHi: body.name_hi || null }),
       ...(body.email !== undefined && { email: body.email }),
       ...(body.mobile_number !== undefined && { mobileNumber: body.mobile_number }),
       updatedAt: new Date(),

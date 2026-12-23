@@ -16,6 +16,8 @@ function toScaled(value: string | number, scale: number): bigint {
 
 export const toPaise = (v: string | number) => toScaled(v, 2);
 export const toMg = (v: string | number) => toScaled(v, 3);
+/** Silver rate per gram with 5 decimals (a per-kg rate / 1000 kept exact). */
+export const toRate = (v: string | number) => toScaled(v, 5);
 export const paiseToNumber = (p: bigint) => Number(p) / 100;
 
 /** Exact paise -> "1234.50" string for sending to the API. */
@@ -38,6 +40,19 @@ export function discountPaise(base: bigint, value: string, mode: DiscountMode) {
   return (base * pctX100 * 2n + 10000n) / 20000n;
 }
 export const mgToNumber = (mg: bigint) => Number(mg) / 1000;
+
+/**
+ * Old item taken in exchange (mirrors the server):
+ *   net weight = weight − less weight;  value = net weight × touch % × rate ÷ 100
+ */
+export function calcExchange(e: { weight: string; less_weight: string; touch: string; rate: string }) {
+  const netWeightMg = toMg(e.weight || '0') - toMg(e.less_weight || '0');
+  const touchX100 = toPaise(e.touch || '0'); // 92.5 % -> 9250
+  const ratePaise = toPaise(e.rate || '0');
+  const den = 10_000_000n; // 1000 mg/g × 100 × 100 %
+  const amount = netWeightMg > 0n ? (netWeightMg * touchX100 * ratePaise * 2n + den) / (den * 2n) : 0n;
+  return { netWeightMg, amount };
+}
 
 export interface DraftLine {
   weight: string;

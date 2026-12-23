@@ -1,16 +1,17 @@
 import { useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Users } from 'lucide-react';
+import { useSearchParams } from 'react-router-dom';
+import { ArrowRight, Users } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { api } from '../lib/api';
 import { useAsync } from '../lib/hooks';
 import { formatMoney, num } from '../lib/format';
+import { localName } from '../lib/transliterate';
 import type { Party } from '../lib/types';
 import { Badge, Button, Card, CardHeader, Input, PageHeader } from '../components/ui';
 import BillingFlow, { Stepper } from '../components/billing/BillingFlow';
 
 export default function WholesaleBillPage() {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [params] = useSearchParams();
   const preselect = Number(params.get('party')) || null;
   const [selectedId, setSelectedId] = useState<number | null>(preselect);
@@ -36,22 +37,19 @@ export default function WholesaleBillPage() {
 
   return (
     <div>
-      <Link to="/wholesale" className="no-print mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {t('wholesale.title')}
-      </Link>
-      <PageHeader title={t('wholesale.newBill')} subtitle={t('wholesale.newBillSubtitle')} />
+      <PageHeader title={t('wholesale.newBill')} />
       {owner && confirmed ? (
         <BillingFlow
           key={billKey}
           type="wholesale"
           owner={owner}
-          ownerStepLabel={t('stock.party')}
+          ownerStepLabel={t('retail.steps.customer')}
           ownerCard={
             <Card className="flex flex-wrap items-center justify-between gap-3 !py-3">
               <div>
                 <p className="text-xs text-muted">{t('retail.billingFor')}</p>
                 <p className="font-semibold text-ink">
-                  {owner.name} <span className="font-normal text-muted">· {owner.mobileNumber}</span>
+                  {localName(lang, owner.name)} <span className="font-normal text-muted">· {owner.mobileNumber}</span>
                 </p>
               </div>
               <Badge tone="gold">{t(`partyTypes.${owner.partyType}`)}</Badge>

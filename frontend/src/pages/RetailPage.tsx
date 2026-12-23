@@ -1,10 +1,12 @@
 import { useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { Mail, Phone, Search, UserCheck, UserPlus } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useToast } from '../context/AppProviders';
 import { api, ApiError } from '../lib/api';
 import { digitsOnly, formatDate, formatMoney, num } from '../lib/format';
+import { localName } from '../lib/transliterate';
+import { LocalNameFields } from '../components/LocalNameFields';
 import type { Customer, CustomerDetail } from '../lib/types';
 import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader } from '../components/ui';
 import { PaymentBadge } from '../components/badges';
@@ -15,9 +17,21 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function RetailPage() {
   const { t } = useI18n();
-  const [customer, setCustomer] = useState<CustomerDetail | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
+  const location = useLocation();
+  // A customer passed from their detail page ("New Retail Bill") skips the mobile lookup.
+  const passed = (location.state as { customer?: CustomerDetail } | null)?.customer ?? null;
+  const [customer, setCustomer] = useState<CustomerDetail | null>(passed);
+  const [confirmed, setConfirmed] = useState(!!passed);
   const [billKey, setBillKey] = useState(0);
+  const [locKey, setLocKey] = useState(location.key);
+
+  // Arriving again (e.g. from the sidebar or another customer's page) starts a fresh bill.
+  if (location.key !== locKey) {
+    setLocKey(location.key);
+    setCustomer(passed);
+    setConfirmed(!!passed);
+    setBillKey((k) => k + 1);
+  }
 
   const reset = () => {
     setCustomer(null);
@@ -27,7 +41,7 @@ export default function RetailPage() {
 
   return (
     <div>
-      <PageHeader title={t('retail.title')} subtitle={t('retail.subtitle')} />
+      <PageHeader title={t('retail.title')} />
       {customer && confirmed ? (
         <BillingFlow
           key={billKey}
@@ -58,7 +72,7 @@ export default function RetailPage() {
 }
 
 function CustomerStrip({ customer, onChange }: { customer: CustomerDetail | Customer; onChange: () => void }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   return (
     <Card className="flex flex-wrap items-center justify-between gap-3 !py-3">
       <div className="flex items-center gap-3">
@@ -68,7 +82,7 @@ function CustomerStrip({ customer, onChange }: { customer: CustomerDetail | Cust
         <div>
           <p className="text-xs text-muted">{t('retail.billingFor')}</p>
           <p className="font-semibold text-ink">
-            {customer.name} <span className="font-normal text-muted">· {customer.mobileNumber}</span>
+            {localName(lang, customer.name, customer.nameTa, customer.nameHi)} <span className="font-normal text-muted">· {customer.mobileNumber}</span>
           </p>
         </div>
       </div>
@@ -108,7 +122,7 @@ function CustomerStep({ initial, onSelect }: { initial: CustomerDetail | null; o
   }
 
   return (
-    <div className="grid gap-5 lg:grid-cols-[minmax(0,380px)_1fr]">
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)]">
       <Card>
         <CardHeader title={t('retail.enterMobile')} icon={Phone} />
         <form onSubmit={search} className="space-y-3">
@@ -119,8 +133,11 @@ function CustomerStep({ initial, onSelect }: { initial: CustomerDetail | null; o
             placeholder="9876543210"
             value={mobile}
             onChange={(e) => {
-              setMobile(digitsOnly(e.target.value));
+              const value = digitsOnly(e.target.value);
+              setMobile(value);
               setFound(null);
+              // Clear the "invalid number" message as soon as a valid 10-digit number is typed.
+              if (mobileError && MOBILE_RE.test(value)) setMobileError(null);
             }}
             error={mobileError}
             hint={t('retail.mobileHint')}
@@ -135,7 +152,7 @@ function CustomerStep({ initial, onSelect }: { initial: CustomerDetail | null; o
       {found ? (
         <Card className="animate-fade-in">
           <CardHeader
-            title={found.name}
+            title={localName(lang, found.name, found.nameTa, found.nameHi)}
             subtitle={t('retail.existingCustomer')}
             icon={UserCheck}
             actions={
@@ -248,7 +265,10 @@ export function NewCustomerModal({
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [mob, setMob] = useState(mobile);
+  const [local, setLocal] = useState({ nameTa: '', nameHi: '' });
   const [errors, setErrors] = useState<Record<string, string>>({});
+  // A field's error goes away as soon as it is edited; it is checked again on save.
+  const clearError = (field: string) => setErrors((e) => (e[field] ? { ...e, [field]: '' } : e));
   const [saving, setSaving] = useState(false);
   const [lastOpen, setLastOpen] = useState(false);
 
@@ -259,6 +279,7 @@ export function NewCustomerModal({
       setName(initialName);
       setEmail(initialEmail);
       setMob(mobile);
+      setLocal({ nameTa: '', nameHi: '' });
       setErrors({});
     }
   }
@@ -273,7 +294,13 @@ export function NewCustomerModal({
     if (Object.keys(errs).length) return;
     setSaving(true);
     try {
-      const r = await api.post<{ data: Customer }>('/customers', { name, email: email || null, mobile_number: mob });
+      const r = await api.post<{ data: Customer }>('/customers', {
+        name,
+        name_ta: local.nameTa.trim() || null,
+        name_hi: local.nameHi.trim() || null,
+        email: email || null,
+        mobile_number: mob,
+      });
       notify(t('retail.registered'));
       onCreated(r.data);
     } catch (err) {
@@ -302,14 +329,18 @@ export function NewCustomerModal({
     >
       <form id="new-customer-form" onSubmit={submit} className="space-y-3">
         <p className="text-sm text-muted">{t('retail.newCustomerHint')}</p>
-        <Input label={t('common.name')} required value={name} onChange={(e) => setName(e.target.value)} error={errors.name} maxLength={120} autoFocus />
-        <Input label={t('common.email')} type="email" value={email} onChange={(e) => setEmail(e.target.value)} error={errors.email} maxLength={255} />
+        <Input label={t('common.name')} required value={name} onChange={(e) => { setName(e.target.value); clearError('name'); }} error={errors.name} maxLength={120} autoFocus />
+        <LocalNameFields name={name} nameTa={local.nameTa} nameHi={local.nameHi} onChange={setLocal} />
+        <Input label={t('common.email')} type="email" value={email} onChange={(e) => { setEmail(e.target.value); clearError('email'); }} error={errors.email} maxLength={255} />
         <Input
           label={t('common.mobile')}
           required
           inputMode="numeric"
           value={mob}
-          onChange={(e) => setMob(digitsOnly(e.target.value))}
+          onChange={(e) => {
+            setMob(digitsOnly(e.target.value));
+            clearError('mobile');
+          }}
           error={errors.mobile}
           prefix="+91"
         />

@@ -1,13 +1,15 @@
 import { useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { ArrowLeft, Info, Mail, Pencil, Phone, SearchX, ShoppingBag, UserPlus } from 'lucide-react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { Info, Mail, Pencil, Phone, SearchX, ShoppingBag, UserPlus, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useToast } from '../context/AppProviders';
 import { api, ApiError } from '../lib/api';
 import { useAsync, useDebounced } from '../lib/hooks';
-import { digitsOnly, formatDate, formatMoney, num } from '../lib/format';
+import { dateInputToIso, digitsOnly, formatDate, formatMoney, num } from '../lib/format';
+import { localName } from '../lib/transliterate';
+import { LocalNameFields } from '../components/LocalNameFields';
 import type { Customer, CustomerDetail } from '../lib/types';
-import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader, PageLoader, StatCard } from '../components/ui';
+import { Button, Card, CardHeader, DataTable, Input, Modal, PageHeader, PageLoader, Select, StatCard } from '../components/ui';
 import { PaymentBadge } from '../components/badges';
 import { NewCustomerModal } from './RetailPage';
 
@@ -17,17 +19,37 @@ export default function CustomersPage() {
   const [search, setSearch] = useState('');
   const [limit, setLimit] = useState(50);
   const [adding, setAdding] = useState(false);
+  const [sort, setSort] = useState('recent');
+  const [hasBills, setHasBills] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const filtered = !!(hasBills || from || to);
   const debounced = useDebounced(search);
   const { data, loading, reload } = useAsync(
-    () => api.get<{ data: Customer[]; total: number }>('/customers', { search: debounced, limit }),
-    [debounced, limit],
+    () =>
+      api.get<{ data: Customer[]; total: number }>('/customers', {
+        search: debounced,
+        sort,
+        has_bills: hasBills,
+        from: dateInputToIso(from),
+        to: dateInputToIso(to, 1),
+        limit,
+      }),
+    [debounced, sort, hasBills, from, to, limit],
   );
+  const clearFilters = () => {
+    setSort('recent');
+    setHasBills('');
+    setFrom('');
+    setTo('');
+  };
 
   // "Add Customer" is offered only after a real search (3+ characters) has finished with no match,
   // so staff always check for an existing record before creating a new one.
   const query = search.trim();
   const searched = query.length >= 3 && debounced.trim() === query && !loading && !!data;
-  const noMatch = searched && data.total === 0;
+  // With a filter on, an empty list means "nobody matches the filter", not "this is a new customer".
+  const noMatch = searched && !filtered && data.total === 0;
   // Carry what was typed into the new-customer form.
   const prefill = /^[0-9+s-]+$/.test(query)
     ? { mobile: digitsOnly(query).slice(-10), name: '', email: '' }
@@ -37,7 +59,7 @@ export default function CustomersPage() {
 
   return (
     <div>
-      <PageHeader title={t('customers.title')} subtitle={t('customers.subtitle')} />
+      <PageHeader title={t('customers.title')} />
       <Card>
         <Input
           placeholder={t('customers.searchPlaceholder')}
@@ -47,6 +69,37 @@ export default function CustomersPage() {
           aria-label={t('common.search')}
           autoFocus
         />
+        <div className="mb-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <Select
+            label={t('customers.sortBy')}
+            value={sort}
+            onChange={(e) => setSort(e.target.value)}
+            options={[
+              { value: 'recent', label: t('customers.sortRecent') },
+              { value: 'name', label: t('customers.sortName') },
+              { value: 'bills', label: t('customers.sortBills') },
+              { value: 'purchases', label: t('customers.sortPurchases') },
+              { value: 'last_purchase', label: t('customers.sortLastPurchase') },
+            ]}
+          />
+          <Select
+            label={t('customers.billsFilter')}
+            value={hasBills}
+            onChange={(e) => setHasBills(e.target.value)}
+            placeholder={t('common.all')}
+            options={[
+              { value: 'with', label: t('customers.withBills') },
+              { value: 'without', label: t('customers.withoutBills') },
+            ]}
+          />
+          <Input label={t('customers.purchasedFrom')} type="date" value={from} onChange={(e) => setFrom(e.target.value)} />
+          <Input label={t('customers.purchasedTo')} type="date" value={to} onChange={(e) => setTo(e.target.value)} />
+          <div className="flex items-end">
+            <Button size="sm" icon={X} onClick={clearFilters}>
+              {t('common.clear')}
+            </Button>
+          </div>
+        </div>
         {!noMatch && (
           <p className="mb-4 flex items-start gap-2 text-xs text-muted">
             <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -72,7 +125,7 @@ export default function CustomersPage() {
           onRowClick={(r) => navigate(`/customers/${r.id}`)}
           empty={t('common.noData')}
           columns={[
-            { key: 'n', header: t('common.name'), render: (r) => <span className="font-medium">{r.name}</span> },
+            { key: 'n', header: t('common.name'), render: (r) => <span className="font-medium">{localName(lang, r.name, r.nameTa, r.nameHi)}</span> },
             { key: 'm', header: t('common.mobile'), render: (r) => r.mobileNumber },
             { key: 'e', header: t('common.email'), render: (r) => r.email ?? '—', hideSm: true },
             { key: 'b', header: t('customers.bills'), align: 'right', render: (r) => r.invoiceCount ?? 0, hideSm: true },
@@ -117,18 +170,16 @@ export function CustomerDetailPage() {
 
   return (
     <div>
-      <Link to="/customers" className="mb-3 inline-flex items-center gap-1 text-sm text-muted hover:text-ink">
-        <ArrowLeft className="h-4 w-4" /> {t('customers.title')}
-      </Link>
       <PageHeader
-        title={c.name}
+        title={localName(lang, c.name, c.nameTa, c.nameHi)}
         subtitle={t('customers.since', { date: formatDate(c.createdAt, lang) })}
         actions={
           <>
             <Button variant="outline" icon={Pencil} onClick={() => setEditing(true)}>
               {t('common.edit')}
             </Button>
-            <Button icon={ShoppingBag} onClick={() => navigate('/retail')}>
+            {/* Existing customer: go straight to billing, no mobile lookup. */}
+            <Button icon={ShoppingBag} onClick={() => navigate('/retail', { state: { customer: c } })}>
               {t('dashboard.newRetailBill')}
             </Button>
           </>
@@ -205,12 +256,16 @@ function EditCustomerModal({ customer, onClose, onSaved }: { customer: Customer 
   const { t, te } = useI18n();
   const notify = useToast();
   const [form, setForm] = useState({ name: '', email: '', mobile_number: '' });
+  const [local, setLocal] = useState({ nameTa: '', nameHi: '' });
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [openedFor, setOpenedFor] = useState<number | null>(null);
   if ((customer?.id ?? null) !== openedFor) {
     setOpenedFor(customer?.id ?? null);
-    if (customer) setForm({ name: customer.name, email: customer.email ?? '', mobile_number: customer.mobileNumber });
+    if (customer) {
+      setForm({ name: customer.name, email: customer.email ?? '', mobile_number: customer.mobileNumber });
+      setLocal({ nameTa: customer.nameTa ?? '', nameHi: customer.nameHi ?? '' });
+    }
     setErrors({});
   }
 
@@ -224,7 +279,12 @@ function EditCustomerModal({ customer, onClose, onSaved }: { customer: Customer 
     if (Object.keys(errs).length) return;
     setSaving(true);
     try {
-      await api.patch(`/customers/${customer.id}`, { ...form, email: form.email || null });
+      await api.patch(`/customers/${customer.id}`, {
+        ...form,
+        email: form.email || null,
+        name_ta: local.nameTa.trim() || null,
+        name_hi: local.nameHi.trim() || null,
+      });
       notify(t('customers.saved'));
       onSaved();
     } catch (err) {
@@ -253,6 +313,7 @@ function EditCustomerModal({ customer, onClose, onSaved }: { customer: Customer 
     >
       <form id="edit-customer" onSubmit={submit} className="space-y-3">
         <Input label={t('common.name')} required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} error={errors.name} />
+        <LocalNameFields name={form.name} nameTa={local.nameTa} nameHi={local.nameHi} onChange={setLocal} />
         <Input label={t('common.email')} type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} />
         <Input
           label={t('common.mobile')}

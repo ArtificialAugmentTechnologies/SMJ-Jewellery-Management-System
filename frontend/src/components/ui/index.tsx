@@ -12,7 +12,8 @@ import {
   type SelectHTMLAttributes,
   type TextareaHTMLAttributes,
 } from 'react';
-import { Loader2, X, type LucideIcon } from 'lucide-react';
+import { ArrowRight, Loader2, X, type LucideIcon } from 'lucide-react';
+import { Link } from 'react-router-dom';
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
 export { cx };
@@ -86,7 +87,7 @@ interface FieldWrapProps {
 
 function FieldWrap({ label, hint, error, required, id, children, className }: FieldWrapProps) {
   return (
-    <div className={cx('flex flex-col gap-1.5', className)}>
+    <div className={cx('flex min-w-0 flex-col gap-1.5', className)}>
       {label && (
         <label htmlFor={id} className="text-xs font-medium text-muted">
           {label}
@@ -246,7 +247,7 @@ export function Textarea({ label, hint, error, wrapClassName, className, id, req
 
 export function Card({ children, className, padded = true }: { children: ReactNode; className?: string; padded?: boolean }) {
   return (
-    <div className={cx('rounded-2xl border border-line bg-surface shadow-sm shadow-gold-900/[0.03]', padded && 'p-4 sm:p-5', className)}>
+    <div className={cx('min-w-0 rounded-2xl border border-line bg-surface shadow-sm shadow-gold-900/3', padded && 'p-4 sm:p-5', className)}>
       {children}
     </div>
   );
@@ -280,7 +281,8 @@ export function PageHeader({ title, subtitle, actions }: { title: ReactNode; sub
         <h1 className="font-display text-2xl font-semibold tracking-tight text-ink sm:text-3xl">{title}</h1>
         {subtitle && <p className="mt-1 text-sm text-muted">{subtitle}</p>}
       </div>
-      {actions && <div className="no-print flex flex-wrap items-center gap-2">{actions}</div>}
+      {/* Phones: the buttons share the full width, so they are big and easy to tap. */}
+      {actions && <div className="no-print flex w-full flex-wrap items-center gap-2 sm:w-auto *:flex-1 sm:*:flex-none">{actions}</div>}
     </div>
   );
 }
@@ -293,12 +295,17 @@ export function StatCard({
   sub,
   icon: Icon,
   tone = 'gold',
+  to,
+  action,
 }: {
   label: ReactNode;
   value: ReactNode;
   sub?: ReactNode;
   icon?: LucideIcon;
   tone?: 'gold' | 'green' | 'blue' | 'rose' | 'slate';
+  /** When set, the whole card is a link to this page, with an `action` button label at the bottom. */
+  to?: string;
+  action?: ReactNode;
 }) {
   const tones = {
     gold: 'bg-gold-50 text-gold-700 dark:bg-gold-900/40 dark:text-gold-300',
@@ -307,21 +314,32 @@ export function StatCard({
     rose: 'bg-rose-50 text-rose-700 dark:bg-rose-900/30 dark:text-rose-300',
     slate: 'bg-stone-100 text-stone-700 dark:bg-stone-800/60 dark:text-stone-300',
   };
-  return (
-    <Card className="animate-fade-in">
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="text-xs font-medium uppercase tracking-wide text-muted">{label}</p>
-          <p className="tabular mt-2 truncate text-2xl font-semibold text-ink">{value}</p>
-          {sub && <p className="mt-1 text-xs text-muted">{sub}</p>}
-        </div>
-        {Icon && (
-          <span className={cx('flex h-10 w-10 shrink-0 items-center justify-center rounded-xl', tones[tone])}>
-            <Icon className="h-5 w-5" />
-          </span>
-        )}
+  const body = (
+    <div className="flex items-start justify-between gap-3">
+      <div className="min-w-0">
+        <p className="text-xs font-medium uppercase tracking-wide text-muted">{label}</p>
+        <p className="tabular mt-2 truncate text-2xl font-semibold text-ink">{value}</p>
+        {sub && <p className="mt-1 text-xs text-muted">{sub}</p>}
       </div>
-    </Card>
+      {Icon && (
+        <span className={cx('flex h-10 w-10 shrink-0 items-center justify-center rounded-xl', tones[tone])}>
+          <Icon className="h-5 w-5" />
+        </span>
+      )}
+    </div>
+  );
+  if (!to) return <Card className="animate-fade-in">{body}</Card>;
+  return (
+    <Link
+      to={to}
+      className="group animate-fade-in flex flex-col rounded-2xl border border-line bg-surface p-4 shadow-sm shadow-gold-900/3 transition hover:-translate-y-0.5 hover:border-gold-300 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-gold-400/60 dark:hover:border-gold-700 sm:p-5"
+    >
+      <div className="mb-4">{body}</div>
+      {/* Pinned to the bottom, so the buttons of a row of cards line up. */}
+      <span className="mt-auto inline-flex items-center gap-1 self-start rounded-lg bg-surface-2 px-3 py-1.5 text-xs font-medium text-gold-700 transition group-hover:bg-gold-50 dark:text-gold-300 dark:group-hover:bg-gold-900/40">
+        {action} <ArrowRight className="h-3.5 w-3.5 transition group-hover:translate-x-0.5" />
+      </span>
+    </Link>
   );
 }
 

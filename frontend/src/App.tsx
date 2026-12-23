@@ -1,7 +1,7 @@
 import { lazy, Suspense, type ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { I18nProvider } from './i18n';
-import { AuthProvider, RateProvider, ThemeProvider, ToastProvider, useAuth } from './context/AppProviders';
+import { AuthProvider, ModeProvider, RateProvider, ThemeProvider, ToastProvider, useAuth } from './context/AppProviders';
 import AppLayout from './components/layout/AppLayout';
 import { PageLoader } from './components/ui';
 import LoginPage from './pages/LoginPage';
@@ -20,7 +20,16 @@ const StockPage = lazy(() => import('./pages/StockPage'));
 const GoldRatePage = lazy(() => import('./pages/GoldRatePage'));
 const BillingPage = lazy(() => import('./pages/BillingPage'));
 const InvoicePage = lazy(() => import('./pages/BillingPage').then((m) => ({ default: m.InvoicePage })));
+const SettlementPage = lazy(() => import('./pages/SettlementPage'));
+const BillAccountPage = lazy(() => import('./pages/BillAccountPage'));
+const ReceiptPage = lazy(() => import('./pages/ReceiptPage'));
+const StatementPage = lazy(() => import('./pages/StatementPage'));
+const ChildBillPage = lazy(() => import('./pages/ChildBillPage'));
 const InvoiceEditPage = lazy(() => import('./pages/BillingPage').then((m) => ({ default: m.InvoiceEditPage })));
+const PurchasePage = lazy(() => import('./pages/PurchasePage'));
+const PurchaseDetailPage = lazy(() => import('./pages/PurchasePage').then((m) => ({ default: m.PurchaseDetailPage })));
+const ExternalPurchasesPage = lazy(() => import('./pages/ExternalPurchasesPage'));
+const ScanPage = lazy(() => import('./pages/ScanPage'));
 const ReportsPage = lazy(() => import('./pages/ReportsPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 
@@ -39,6 +48,7 @@ export default function App() {
         <ToastProvider>
           <AuthProvider>
             <RateProvider>
+              <ModeProvider>
               <BrowserRouter>
                 <Suspense fallback={<PageLoader />}>
                   <Routes>
@@ -56,9 +66,18 @@ export default function App() {
                       <Route path="wholesale/new-bill" element={<WholesaleBillPage />} />
                       <Route path="wholesale/parties/:id" element={<PartyDetailPage />} />
                       <Route path="wholesale/distributions/:id" element={<DistributionDetailPage />} />
+                      <Route path="wholesale/settlements/:id" element={<SettlementPage />} />
+                      <Route path="wholesale/bills/:id" element={<BillAccountPage />} />
+                      <Route path="wholesale/bills/:id/child" element={<ChildBillPage />} />
+                      <Route path="wholesale/receipts/:id" element={<ReceiptPage />} />
+                      <Route path="wholesale/parties/:id/statement" element={<StatementPage />} />
+                      <Route path="purchase" element={<PurchasePage />} />
+                      <Route path="purchase/:id" element={<PurchaseDetailPage />} />
+                      <Route path="external-purchases" element={<ExternalPurchasesPage />} />
                       <Route path="customers" element={<CustomersPage />} />
                       <Route path="customers/:id" element={<CustomerDetailPage />} />
                       <Route path="products" element={<ProductsPage />} />
+                      <Route path="scan" element={<ScanPage />} />
                       <Route path="stock" element={<StockPage />} />
                       <Route path="gold-rate" element={<GoldRatePage />} />
                       <Route path="billing" element={<BillingPage />} />
@@ -71,6 +90,7 @@ export default function App() {
                   </Routes>
                 </Suspense>
               </BrowserRouter>
+              </ModeProvider>
             </RateProvider>
           </AuthProvider>
         </ToastProvider>
